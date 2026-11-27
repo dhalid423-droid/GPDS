@@ -1,0 +1,13 @@
+pyproject.toml
+gpds/__init__.py
+gpds/bootstrap.py
+gpds/cli.py
+gpds/db.py
+gpds/environments.py
+gpds/paths.py
+gpds/store.py
+gpds.egg-info/PKG-INFO
+gpds.egg-info/SOURCES.txt
+gpds.egg-info/dependency_links.txt
+gpds.egg-info/entry_points.txt
+gpds.egg-info/top_level.txt

@@ -1,0 +1,2 @@
+[console_scripts]
+gpds = gpds.cli:main
