@@ -1,1 +1,17 @@
-__all__ = ["paths", "db", "store", "resolver", "environments", "bootstrap", "cli"]
+"""
+GPDS — Global Python Dependency Store.
+One Global Library Store. Multiple Library Versions. Automatic Dependency Selection.
+"""
+
+__version__ = "0.2.0"
+__all__ = [
+    "paths",
+    "db",
+    "store",
+    "pep440",
+    "hardware",
+    "environments",
+    "bootstrap",
+    "pip_hook",
+    "cli",
+]
