@@ -1,31 +1,28 @@
 """
-PEP 440 version and specifier parsing with packaging integration and self-contained fallback.
-Zero external dependencies required.
+Self-contained PEP 440 version, specifier, requirement, and environment marker engine.
+Zero external dependencies required so Python startup stays clean and fast.
 """
 import os
 import re
 import sys
+from typing import Iterable, List, Optional, Tuple
+
 
 def canonicalize_name(name: str) -> str:
     """PEP 503 canonical name normalization."""
     return re.sub(r"[-_.]+", "-", name).lower()
 
-try:
-    from packaging.version import Version as _PackagingVersion
-    from packaging.specifiers import SpecifierSet as _PackagingSpecifierSet
-    _HAS_PACKAGING = True
-except ImportError:
-    _HAS_PACKAGING = False
 
 class FallbackVersion:
-    """Self-contained PEP 440 version parser for environments without `packaging`."""
+    """Self-contained PEP 440 version parser and comparator."""
+
     _REGEX = re.compile(
         r"^\s*"
         r"(?:(?P<epoch>\d+)!)?"
         r"(?P<release>\d+(?:\.\d+)*)"
-        r"(?P<pre>[-._]?(?P<pre_type>a|b|rc|alpha|beta|c|pre|preview)(?P<pre_num>\d+))?"
-        r"(?P<post>[-._]?(?P<post_type>post|rev|r)(?P<post_num>\d+))?"
-        r"(?P<dev>[-._]?(?P<dev_type>dev)(?P<dev_num>\d+))?"
+        r"(?P<pre>[-._]?(?P<pre_type>a|b|rc|alpha|beta|c|pre|preview)(?P<pre_num>\d*))?"
+        r"(?P<post>[-._]?(?:(?P<post_type>post|rev|r)(?P<post_num>\d*)|-(?P<post_short>\d+)))?"
+        r"(?P<dev>[-._]?(?P<dev_type>dev)(?P<dev_num>\d*))?"
         r"(?:\+(?P<local>[a-z0-9]+(?:[-._][a-z0-9]+)*))?"
         r"\s*$",
         re.IGNORECASE,
@@ -35,7 +32,6 @@ class FallbackVersion:
         self.raw = str(version_str).strip()
         match = self._REGEX.match(self.raw)
         if not match:
-            # Fallback to simple numeric splitting
             parts = re.split(r"[^\d]+", self.raw)
             nums = tuple(int(p) for p in parts if p.isdigit())
             self.epoch = 0
@@ -49,24 +45,28 @@ class FallbackVersion:
         gd = match.groupdict()
         self.epoch = int(gd["epoch"]) if gd["epoch"] else 0
         self.release = tuple(int(x) for x in gd["release"].split("."))
-        
+
         pre_type = gd.get("pre_type")
         if pre_type:
-            pre_type = pre_type.lower()
-            if pre_type in ("alpha",): pre_type = "a"
-            elif pre_type in ("beta",): pre_type = "b"
-            elif pre_type in ("c", "pre", "preview"): pre_type = "rc"
-            self.pre = (pre_type, int(gd["pre_num"]) if gd["pre_num"] else 0)
+            pt = pre_type.lower()
+            if pt == "alpha":
+                pt = "a"
+            elif pt == "beta":
+                pt = "b"
+            elif pt in ("c", "pre", "preview"):
+                pt = "rc"
+            self.pre = (pt, int(gd["pre_num"]) if gd["pre_num"] else 0)
         else:
             self.pre = None
 
-        post_type = gd.get("post_type")
-        if post_type:
+        if gd.get("post_type"):
             self.post = int(gd["post_num"]) if gd["post_num"] else 0
+        elif gd.get("post_short") is not None:
+            self.post = int(gd["post_short"])
         else:
             self.post = None
 
-        self.dev = int(gd["dev_num"]) if gd.get("dev") else None
+        self.dev = (int(gd["dev_num"]) if gd["dev_num"] else 0) if gd.get("dev") else None
         self.local = gd.get("local")
 
     def _pad_release(self, length: int) -> tuple:
@@ -74,27 +74,28 @@ class FallbackVersion:
             return self.release
         return self.release + (0,) * (length - len(self.release))
 
-    def _key(self):
-        # Comparison key: (epoch, release, pre_sort, post_sort, dev_sort)
-        # Pre-releases sort BEFORE normal release (pre_sort = 0 for pre, 1 for final)
-        pre_sort = (0, self.pre) if self.pre else (1, ())
-        post_sort = (1, self.post) if self.post is not None else (0, ())
-        dev_sort = (0, self.dev) if self.dev is not None else (1, ())
-        return (self.epoch, self.release, pre_sort, post_sort, dev_sort)
+    def _cmp_key(self, release_len: int) -> tuple:
+        rel = self._pad_release(release_len)
+        # PEP 440 ordering within same (epoch, release):
+        # dev < pre.dev < pre < final < post.dev < post
+        if self.pre is None and self.post is None and self.dev is not None:
+            suffix = (-1, self.dev, "", 0, 0)
+        elif self.pre is not None:
+            dev_flag = 0 if self.dev is not None else 1
+            post_flag = 1 if self.post is not None else 0
+            suffix = (0, self.pre[0], self.pre[1], dev_flag, self.dev or 0, post_flag, self.post or 0)
+        elif self.post is not None:
+            dev_flag = 0 if self.dev is not None else 1
+            suffix = (2, self.post, dev_flag, self.dev or 0, 0)
+        else:
+            suffix = (1, 0, 0, 0, 0)
+        return (self.epoch, rel, suffix)
 
     def __lt__(self, other):
         if not isinstance(other, FallbackVersion):
             other = FallbackVersion(str(other))
         max_len = max(len(self.release), len(other.release))
-        s_rel = self._pad_release(max_len)
-        o_rel = other._pad_release(max_len)
-        s_key = (self.epoch, s_rel, (0, self.pre) if self.pre else (1, ()),
-                 (1, self.post) if self.post is not None else (0, ()),
-                 (0, self.dev) if self.dev is not None else (1, ()))
-        o_key = (other.epoch, o_rel, (0, other.pre) if other.pre else (1, ()),
-                 (1, other.post) if other.post is not None else (0, ()),
-                 (0, other.dev) if other.dev is not None else (1, ()))
-        return s_key < o_key
+        return self._cmp_key(max_len) < other._cmp_key(max_len)
 
     def __le__(self, other):
         return self == other or self < other
@@ -109,11 +110,13 @@ class FallbackVersion:
         if not isinstance(other, FallbackVersion):
             other = FallbackVersion(str(other))
         max_len = max(len(self.release), len(other.release))
-        return (self.epoch == other.epoch and
-                self._pad_release(max_len) == other._pad_release(max_len) and
-                self.pre == other.pre and
-                self.post == other.post and
-                self.dev == other.dev)
+        return self._cmp_key(max_len) == other._cmp_key(max_len)
+
+    def __hash__(self):
+        trimmed = list(self.release)
+        while len(trimmed) > 1 and trimmed[-1] == 0:
+            trimmed.pop()
+        return hash((self.epoch, tuple(trimmed), self.pre, self.post, self.dev))
 
     def __str__(self):
         return self.raw
@@ -122,18 +125,16 @@ class FallbackVersion:
         return f"<FallbackVersion({self.raw!r})>"
 
 
-def parse_version(v_str: str):
-    if _HAS_PACKAGING:
-        try:
-            return _PackagingVersion(str(v_str).strip())
-        except Exception:
-            pass
+def parse_version(v_str: str) -> FallbackVersion:
+    if isinstance(v_str, FallbackVersion):
+        return v_str
     return FallbackVersion(str(v_str).strip())
 
 
 class SimpleSpecifier:
-    """Evaluates a single clause such as >=1.26.4 or ==2.2.* or ~=1.26.0."""
-    _REGEX = re.compile(r"^\s*(==|!=|<=|>=|<|>|~=|===)\s*(.+)$")
+    """Evaluates a single clause such as >=1.26.4, ==2.2.*, or ~=1.26.0."""
+
+    _REGEX = re.compile(r"^\s*(===|==|!=|<=|>=|~=|<|>)\s*(.+)$")
 
     def __init__(self, clause: str):
         clause = clause.strip()
@@ -146,19 +147,19 @@ class SimpleSpecifier:
             self.target = clause
 
     def contains(self, version) -> bool:
-        v = parse_version(version) if not hasattr(version, "release") else version
-        
-        # Handle wildcard ==1.26.*
+        v = parse_version(version)
+
         if self.target.endswith(".*"):
             prefix = self.target[:-2].strip()
-            # compare prefix components
-            target_parts = prefix.split(".")
-            v_parts = [str(x) for x in v.release[:len(target_parts)]]
-            is_match = (v_parts == target_parts)
-            return is_match if self.op == "==" else not is_match
+            target_parts = [int(p) if p.isdigit() else 0 for p in prefix.split(".")]
+            v_padded = v._pad_release(len(target_parts))
+            is_match = list(v_padded[:len(target_parts)]) == target_parts
+            return is_match if self.op == "==" else (not is_match if self.op == "!=" else False)
 
         t = parse_version(self.target)
-        if self.op == "==" or self.op == "===":
+        if self.op == "===":
+            return str(v) == str(t)
+        if self.op == "==":
             return v == t
         if self.op == "!=":
             return v != t
@@ -171,147 +172,238 @@ class SimpleSpecifier:
         if self.op == ">":
             return v > t
         if self.op == "~=":
-            # Compatible release: ~=X.Y.Z -> >=X.Y.Z, ==X.Y.*
-            # ~=X.Y -> >=X.Y, ==X.*
             t_rel = t.release
             if len(t_rel) <= 1:
                 return v >= t
             prefix_len = len(t_rel) - 1
             if v < t:
                 return False
-            return v.release[:prefix_len] == t_rel[:prefix_len]
+            return v.epoch == t.epoch and v._pad_release(prefix_len)[:prefix_len] == t_rel[:prefix_len]
         return True
 
 
 class SimpleSpecifierSet:
     """Evaluates comma-separated specifiers: '>=1.26.4, <2.0.0, !=1.27.0'."""
-    def __init__(self, spec_str: str = ""):
-        self.raw = spec_str or ""
-        self.clauses = []
-        if _HAS_PACKAGING and self.raw:
-            try:
-                self._pkg_spec = _PackagingSpecifierSet(self.raw)
-            except Exception:
-                self._pkg_spec = None
-        else:
-            self._pkg_spec = None
 
-        if not self._pkg_spec and self.raw:
+    def __init__(self, spec_str: str = ""):
+        self.raw = (spec_str or "").strip()
+        self.clauses: List[SimpleSpecifier] = []
+        if self.raw:
             for part in self.raw.split(","):
                 part = part.strip()
                 if part:
                     self.clauses.append(SimpleSpecifier(part))
 
     def contains(self, version) -> bool:
-        if self._pkg_spec:
-            try:
-                v = _PackagingVersion(str(version)) if not isinstance(version, _PackagingVersion) else version
-                return v in self._pkg_spec
-            except Exception:
-                pass
         v = parse_version(version)
         for clause in self.clauses:
             if not clause.contains(v):
                 return False
         return True
 
-    def __contains__(self, version):
+    def __contains__(self, version) -> bool:
         return self.contains(version)
 
-    def __str__(self):
+    def __bool__(self) -> bool:
+        return bool(self.clauses)
+
+    def __str__(self) -> str:
         return self.raw
 
 
-def evaluate_marker(marker_str: str) -> bool:
-    """Safely evaluate environment markers such as:
-    sys_platform == 'win32'
-    python_version >= '3.8'
-    """
-    if not marker_str:
-        return True
-    
-    # Environment context
-    ctx = {
+def _marker_context(extras: Optional[Iterable[str]] = None) -> dict:
+    if hasattr(os, "uname"):
+        machine = os.uname()[4]
+        sysname = os.uname()[0]
+    else:
+        machine = os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64")
+        sysname = "Windows" if os.name == "nt" else sys.platform
+    return {
         "os_name": os.name,
         "sys_platform": sys.platform,
-        "platform_machine": getattr(os, "uname", lambda: None)()[4] if hasattr(os, "uname") else "AMD64",
+        "platform_system": sysname,
+        "platform_machine": machine,
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
         "python_full_version": ".".join(str(x) for x in sys.version_info[:3]),
         "implementation_name": sys.implementation.name,
         "platform_python_implementation": sys.implementation.name.title(),
+        "_extras": {canonicalize_name(e) for e in (extras or ()) if e},
     }
-    
-    # Try using packaging.markers if available
-    if _HAS_PACKAGING:
-        try:
-            from packaging.markers import Marker
-            m = Marker(marker_str)
-            return m.evaluate()
-        except Exception:
-            pass
 
-    # Basic regex-based evaluation for common simple markers
-    # e.g. sys_platform == 'win32'
-    m = re.match(r"^\s*([a-zA-Z_]+)\s*(==|!=|>=|<=|>|<)\s*['\"]([^'\"]+)['\"]\s*$", marker_str)
-    if m:
-        var_name, op, val = m.groups()
-        actual = ctx.get(var_name)
-        if actual is None:
-            return True  # Unknown marker, allow
+
+_MARKER_TOKEN_RE = re.compile(
+    r"""\s*(?:
+        (?P<lparen>\()
+      | (?P<rparen>\))
+      | (?P<op>===|==|!=|<=|>=|~=|<|>|\bnot\s+in\b|\bin\b|\band\b|\bor\b)
+      | (?P<str>'[^']*'|"[^"]*")
+      | (?P<ident>[A-Za-z_][A-Za-z0-9_.]*)
+    )\s*""",
+    re.VERBOSE,
+)
+
+
+def _tokenize_marker(marker_str: str) -> List[Tuple[str, str]]:
+    tokens = []
+    pos = 0
+    while pos < len(marker_str):
+        m = _MARKER_TOKEN_RE.match(marker_str, pos)
+        if not m:
+            return []
+        kind = m.lastgroup
+        val = m.group(kind)
+        if kind == "str":
+            val = val[1:-1]
+        elif kind == "op":
+            val = re.sub(r"\s+", " ", val.lower())
+        tokens.append((kind, val))
+        pos = m.end()
+    return tokens
+
+
+def evaluate_marker(marker_str: str, extras: Optional[Iterable[str]] = None) -> bool:
+    """Safely evaluate PEP 508 environment markers including compound expressions and extras."""
+    if not marker_str or not marker_str.strip():
+        return True
+
+    tokens = _tokenize_marker(marker_str)
+    if not tokens:
+        return False
+
+    ctx = _marker_context(extras)
+    idx = 0
+
+    def peek() -> Optional[Tuple[str, str]]:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def consume() -> Tuple[str, str]:
+        nonlocal idx
+        t = tokens[idx]
+        idx += 1
+        return t
+
+    def resolve_val(tok: Tuple[str, str]) -> Tuple[bool, str]:
+        kind, val = tok
+        if kind == "str":
+            return False, val
+        if val == "extra":
+            return True, ""
+        return False, str(ctx.get(val, ""))
+
+    def eval_cmp(lhs: Tuple[str, str], op: str, rhs: Tuple[str, str]) -> bool:
+        lhs_is_extra, lhs_val = resolve_val(lhs)
+        rhs_is_extra, rhs_val = resolve_val(rhs)
+
+        if lhs_is_extra or rhs_is_extra:
+            target = rhs_val if lhs_is_extra else lhs_val
+            req_extras = ctx["_extras"]
+            norm_target = canonicalize_name(target) if target else ""
+            if op == "==":
+                return norm_target in req_extras
+            if op == "!=":
+                return norm_target not in req_extras
+            if op == "in":
+                return norm_target in req_extras
+            if op == "not in":
+                return norm_target not in req_extras
+            return False
+
         if op == "==":
-            return actual == val
+            return lhs_val == rhs_val
         if op == "!=":
-            return actual != val
-        if op in (">=", "<=", ">", "<"):
-            try:
-                v_act = parse_version(actual)
-                v_val = parse_version(val)
-                if op == ">=": return v_act >= v_val
-                if op == "<=": return v_act <= v_val
-                if op == ">": return v_act > v_val
-                if op == "<": return v_act < v_val
-            except Exception:
-                return True
-    return True
+            return lhs_val != rhs_val
+        if op == "===":
+            return lhs_val == rhs_val
+        if op == "in":
+            return lhs_val in rhs_val
+        if op == "not in":
+            return lhs_val not in rhs_val
+        if op in (">=", "<=", ">", "<", "~="):
+            return SimpleSpecifier(f"{op}{rhs_val}").contains(lhs_val)
+        return False
+
+    def parse_or() -> bool:
+        val = parse_and()
+        while peek() == ("op", "or"):
+            consume()
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def parse_and() -> bool:
+        val = parse_atom()
+        while peek() == ("op", "and"):
+            consume()
+            rhs = parse_atom()
+            val = val and rhs
+        return val
+
+    def parse_atom() -> bool:
+        t = peek()
+        if t == ("lparen", "("):
+            consume()
+            val = parse_or()
+            if peek() == ("rparen", ")"):
+                consume()
+            return val
+        lhs = consume()
+        op_tok = peek()
+        if not op_tok or op_tok[0] != "op":
+            return True
+        op = consume()[1]
+        rhs = consume()
+        return eval_cmp(lhs, op, rhs)
+
+    try:
+        return parse_or()
+    except Exception:
+        return True
 
 
 def parse_requirement(req_str: str):
     """
-    Parses a requirement string into:
+    Parses a PEP 508 requirement string into:
     (name, extras, specifier_set, marker_str)
-    Example:
-    'requests[security] >= 2.28.0, < 3.0.0; sys_platform == "win32"'
-    -> ('requests', ['security'], SimpleSpecifierSet('>= 2.28.0, < 3.0.0'), 'sys_platform == "win32"')
+    Handles extras, parenthesized version specs, direct URLs, and inline comments.
     """
-    # Strip comments and clean
-    req_str = req_str.strip().lstrip("\ufeff")
+    req_str = (req_str or "").strip().lstrip("\ufeff")
     if not req_str or req_str.startswith("#"):
         return None, [], SimpleSpecifierSet(), ""
 
-    # Split environment marker
     marker_str = ""
     if ";" in req_str:
         req_str, marker_str = req_str.split(";", 1)
         req_str = req_str.strip()
         marker_str = marker_str.strip()
+    else:
+        # Strip inline comment on non-marker requirement lines
+        req_str = re.sub(r"\s+#.*$", "", req_str).strip()
 
-    # Split extras: pkg[extra1,extra2]
-    extras = []
+    if not req_str:
+        return None, [], SimpleSpecifierSet(), ""
+
+    # Strip direct URL notation (pkg @ https://...)
+    if "@" in req_str:
+        head, _url = req_str.split("@", 1)
+        req_str = head.strip()
+
+    # Extract extras: pkg[extra1,extra2]
+    extras: List[str] = []
     if "[" in req_str and "]" in req_str:
         b_idx = req_str.find("[")
         e_idx = req_str.find("]", b_idx)
         extras_raw = req_str[b_idx + 1:e_idx]
-        extras = [x.strip() for x in extras_raw.split(",") if x.strip()]
-        req_str = req_str[:b_idx] + req_str[e_idx + 1:]
+        extras = [canonicalize_name(x.strip()) for x in extras_raw.split(",") if x.strip()]
+        req_str = (req_str[:b_idx] + req_str[e_idx + 1:]).strip()
 
-    # Find where specifiers start
-    spec_start = re.search(r"(==|!=|<=|>=|<|>|~=|===)", req_str)
-    if spec_start:
-        name = req_str[:spec_start.start()].strip()
-        specs = req_str[spec_start.start():].strip()
-    else:
-        name = req_str.strip()
-        specs = ""
+    # Separate distribution name from specifiers (including parenthesized forms like 'urllib3 (<3,>=1.21)')
+    name_match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(.*)$", req_str)
+    if not name_match:
+        return None, [], SimpleSpecifierSet(), ""
 
-    norm_name = canonicalize_name(name)
-    return norm_name, extras, SimpleSpecifierSet(specs), marker_str
+    raw_name = name_match.group(1)
+    specs = name_match.group(2).strip()
+    if specs.startswith("(") and specs.endswith(")"):
+        specs = specs[1:-1].strip()
+
+    return canonicalize_name(raw_name), extras, SimpleSpecifierSet(specs), marker_str

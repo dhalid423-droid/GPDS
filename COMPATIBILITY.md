@@ -7,9 +7,9 @@ All tested directly on Windows x86_64:
 | Python Version | Interpreter Path | Pure Python | C-Extensions | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **Python 3.14** | `C:\Python314\python.exe` | Supported | Supported | Verified PASS |
-| **Python 3.12** | `...\Python312\python.exe` | Supported | Supported | Verified PASS |
-| **Python 3.11** | `...\Python311\python.exe` | Supported | Supported | Verified PASS |
-| **Python 3.10** | `...\Python310\python.exe` | Supported | Supported | Verified PASS |
+| **Python 3.12** | `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` | Supported | Supported | Verified PASS |
+| **Python 3.11** | `C:\Python311\python.exe` | Supported | Supported | Verified PASS |
+| **Python 3.10** | `C:\Python310\python.exe` | Supported | Supported | Verified PASS |
 
 ---
 

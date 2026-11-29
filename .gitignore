@@ -7,3 +7,20 @@ build/
 .pytest_cache/
 .venv/
 venv/
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Logs and coverage
+*.log
+.coverage
+htmlcov/

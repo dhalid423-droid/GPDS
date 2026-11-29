@@ -6,7 +6,18 @@ def home() -> Path:
     if env:
         return Path(env)
     if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA", str(Path.home()))
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            profile = os.environ.get("USERPROFILE")
+            if not profile:
+                drive = os.environ.get("HOMEDRIVE")
+                homepath = os.environ.get("HOMEPATH")
+                if drive and homepath:
+                    profile = drive + homepath
+            if profile:
+                base = str(Path(profile) / "AppData" / "Local")
+            else:
+                base = str(Path.home())
     else:
         base = str(Path.home())
     return Path(base) / "GPDS"
