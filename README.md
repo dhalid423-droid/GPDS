@@ -141,21 +141,21 @@ Editable installs, `--target`, `--prefix`, `--root`, `--dry-run`, and local sour
 
 | Command | Purpose |
 | :--- | :--- |
-| `gpds setup` | Deploy the runtime hook and configure persistent integration |
+| `gpds setup [--refresh]` | Deploy the runtime hook and configure persistent integration; `--refresh` forces a new interpreter scan |
 | `gpds status` | Show version, paths, storage use, and integration state |
 | `gpds install <spec>` | Install a package/version into the store |
 | `gpds update <spec>` | Install/update a package in the store |
 | `gpds list [name]` | List stored packages |
 | `gpds uninstall <spec>` | Remove a package from the store (refuses while referenced) |
 | `gpds uninstall --all [--purge]` | Remove GPDS integration; `--purge` also deletes store data |
-| `gpds environments` | List detected Python environments |
+| `gpds environments [--refresh]` | List detected Python environments; `--refresh` forces a new scan |
 | `gpds integrate <path>` | Add the GPDS `.pth` hook to a venv or interpreter |
 | `gpds inspect` | Show project requirements and resolved store paths |
 | `gpds storage` | Show store size and reference counts |
 | `gpds prune [--dry-run]` | Delete packages with zero references |
-| `gpds verify` | Verify SHA-256 hashes of all stored packages |
+| `gpds verify [--full]` | Verify stored packages; incremental by default, `--full` re-hashes every byte |
 | `gpds check` | Check database records against directories on disk |
-| `gpds doctor` | Run diagnostics |
+| `gpds doctor [--full]` | Run diagnostics; `--full` also refreshes hardware info and re-hashes the store |
 | `gpds repair` | Repair the database, hooks, and integration |
 | `gpds disable` | Temporarily remove GPDS from the persistent `PYTHONPATH` |
 
@@ -166,9 +166,10 @@ Editable installs, `--target`, `--prefix`, `--root`, `--dry-run`, and local sour
 ## Verification and recovery
 
 ```powershell
-gpds verify      # non-zero exit if a stored package is missing or modified
+gpds verify      # incremental; non-zero exit if a stored package is missing or modified
+gpds verify --full  # re-hash every byte (slower, detects metadata-preserving tampering)
 gpds check       # non-zero exit if the database and disk disagree
-gpds doctor      # full diagnostic report
+gpds doctor      # diagnostic report (incremental verification)
 gpds repair      # rebuild a corrupt database and restore hooks
 ```
 

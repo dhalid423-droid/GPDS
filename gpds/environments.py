@@ -7,13 +7,30 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
-from . import db
+from . import db, paths
+
+# Bump when the on-disk cache schema changes.
+_ENV_CACHE_VERSION = 1
+_ENV_CACHE_TTL = 6 * 60 * 60
+_MAX_PROBE_WORKERS = 8
+_SCAN_MAX_DEPTH = 1
+
+# Directories that never contain an interpreter we want to register.
+# Skipping "Lib" also excludes the venv bootstrap templates shipped inside
+# every CPython installation (Lib/venv/scripts/nt/python.exe).
+_SKIP_SCAN_DIRS = {
+    "lib", "lib64", "include", "includes", "doc", "docs", "share",
+    "site-packages", "dist-packages", "__pycache__", "node_modules",
+    "venv", ".venv", "env", ".git", ".hg", ".svn", "ensurepip",
+}
 
 
-def _run(py: str, *args, timeout: int = 10) -> Optional[subprocess.CompletedProcess]:
+def _run(py: str, *args, timeout: int = 5) -> Optional[subprocess.CompletedProcess]:
     try:
         return subprocess.run([py, *args], capture_output=True, text=True, timeout=timeout)
     except Exception:
@@ -56,113 +73,233 @@ def probe_python(py: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _iter_python_candidates(root: Path, max_depth: int = _SCAN_MAX_DEPTH):
+    """Yields interpreter executables from a bounded directory walk.
+
+    Never descends into Lib/venv templates or large unrelated trees.
+    """
+    try:
+        root = Path(root)
+        if root.is_file():
+            if root.name.lower() in ("python.exe", "python", "python3"):
+                yield str(root)
+            return
+        if not root.is_dir():
+            return
+    except OSError:
+        return
+
+    base_depth = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
+        depth = len(Path(dirpath).parts) - base_depth
+        dirnames[:] = [
+            d for d in dirnames
+            if d.lower() not in _SKIP_SCAN_DIRS and not d.startswith(".")
+        ]
+        for name in filenames:
+            if name.lower() in ("python.exe", "python", "python3"):
+                yield os.path.join(dirpath, name)
+        if depth >= max_depth:
+            dirnames[:] = []
+
+
+def _candidate_roots() -> List[Path]:
+    roots: List[Path] = []
+    if os.name == "nt":
+        roots += [Path(f"C:/Python{v}") for v in range(310, 316)]
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            roots += [
+                Path(local) / "Programs" / "Python",
+                Path(local) / "Python",
+                Path(local) / "uv" / "python",
+            ]
+        roaming = os.environ.get("APPDATA")
+        if roaming:
+            roots.append(Path(roaming) / "uv" / "python")
+    else:
+        roots += [
+            Path("/usr/bin"),
+            Path("/usr/local/bin"),
+            Path("/opt/homebrew/bin"),
+            Path.home() / ".local" / "bin",
+            Path.home() / ".local" / "share" / "uv" / "python",
+        ]
+
+    uv_dir = os.environ.get("UV_PYTHON_INSTALL_DIR")
+    if uv_dir:
+        roots.append(Path(uv_dir))
+    return roots
+
+
 def scan_common() -> List[str]:
-    """Scans Windows and POSIX systems for all installed Python interpreters."""
+    """Scans Windows and POSIX systems for installed Python interpreters.
+
+    Uses bounded walks of known install roots instead of unbounded recursion,
+    and deduplicates by canonical path before any interpreter is probed.
+    """
     found: List[str] = []
+    seen = set()
 
     def _add(path_str: str):
         if not path_str:
             return
         try:
             p = os.path.abspath(path_str)
-        except Exception:
+            if not os.path.isfile(p):
+                return
+            real = os.path.realpath(p)
+            norm = os.path.normcase(real) if os.name == "nt" else real
+        except OSError:
             return
-        if not os.path.isfile(p):
+        if norm in seen:
             return
-        norm = os.path.normcase(p) if os.name == "nt" else p
-        if any((os.path.normcase(f) if os.name == "nt" else f) == norm for f in found):
-            return
+        seen.add(norm)
         found.append(p)
 
-    # 1. Windows py launcher (py -0p)
+    # 1. Windows py launcher (fast: ~30ms)
     if os.name == "nt":
         py_launcher = shutil.which("py")
         if py_launcher:
-            try:
-                r = subprocess.run([py_launcher, "-0p"], capture_output=True, text=True, timeout=5)
-                if r.returncode == 0:
-                    for line in r.stdout.splitlines():
-                        parts = line.strip().split()
-                        if parts and parts[-1].lower().endswith("python.exe"):
-                            _add(parts[-1])
-            except Exception:
-                pass
-
-    # 2. uv python list
-    uv = shutil.which("uv")
-    if uv:
-        try:
-            r = subprocess.run([uv, "python", "list"], capture_output=True, text=True, timeout=5)
-            if r.returncode == 0:
+            r = _run(py_launcher, "-0p", timeout=3)
+            if r and r.returncode == 0:
                 for line in r.stdout.splitlines():
-                    parts = line.split()
-                    if parts and parts[-1].lower().endswith(("python.exe", "python", "python3")):
+                    parts = line.strip().split()
+                    if parts and parts[-1].lower().endswith("python.exe"):
                         _add(parts[-1])
-        except Exception:
-            pass
 
-    # 3. PATH discovery
+    # 2. PATH discovery
     for name in ("python", "python3"):
         p = shutil.which(name)
         if p:
             _add(p)
 
-    # 4. Standard Windows & POSIX directory roots
-    roots = []
-    if os.name == "nt":
-        roots += [
-            Path("C:/Python310"), Path("C:/Python311"), Path("C:/Python312"),
-            Path("C:/Python313"), Path("C:/Python314"),
-        ]
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            roots.append(Path(local) / "Programs" / "Python")
-            roots.append(Path(local) / "Python")
-        roaming = os.environ.get("APPDATA")
-        if roaming:
-            roots.append(Path(roaming) / "uv" / "python")
-    else:
-        roots += [Path("/usr/bin"), Path("/usr/local/bin"), Path.home() / ".local" / "bin"]
-
-    for root in roots:
-        if not root.exists():
-            continue
-        try:
-            for p in root.rglob("python.exe" if os.name == "nt" else "python"):
-                if p.is_file():
-                    _add(str(p))
-        except Exception:
-            pass
+    # 3. Standard install roots (bounded depth, no Lib/venv template walks)
+    for root in _candidate_roots():
+        for candidate in _iter_python_candidates(root):
+            _add(candidate)
 
     return found
 
 
-def detect_environments() -> List[Dict[str, Any]]:
-    """Detects and registers all discovered environments in the GPDS database."""
-    envs = []
-    seen_exe = set()
-    for py in scan_common():
-        # Skip virtualenv bootstrap templates that mirror a base interpreter
-        if "Lib" + os.sep + "venv" + os.sep in py or "/venv/" in py.replace(os.sep, "/").lower():
-            # still probe; dedup by executable handles it
-            pass
-        info = probe_python(py)
+def _scan_cache_file() -> Path:
+    return paths.home() / "metadata" / "env_scan.json"
+
+
+def _load_scan_cache() -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(_scan_cache_file().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("version") != _ENV_CACHE_VERSION:
+        return None
+    if not isinstance(data.get("environments"), list):
+        return None
+    return data
+
+
+def _cache_is_valid(data: Dict[str, Any]) -> bool:
+    try:
+        if time.time() - float(data.get("scanned_at", 0)) > _ENV_CACHE_TTL:
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    envs = data.get("environments") or []
+    if not envs:
+        return False
+    for env in envs:
+        exe = env.get("executable") or env.get("python")
+        try:
+            if not exe or not os.path.isfile(exe):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _write_scan_cache(envs: List[Dict[str, Any]]) -> None:
+    target = _scan_cache_file()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": _ENV_CACHE_VERSION,
+            "scanned_at": time.time(),
+            "environments": envs,
+        }
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        pass
+
+
+def _safe_probe(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        return probe_python(path)
+    except Exception:
+        return None
+
+
+def _dedupe_probed(infos: List[Optional[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    result: List[Dict[str, Any]] = []
+    seen = set()
+    for info in infos:
         if not info:
             continue
-        exe = info["executable"]
-        norm = os.path.normcase(os.path.abspath(exe)) if os.name == "nt" else os.path.abspath(exe)
-        if norm in seen_exe:
+        exe = info.get("executable") or info.get("python")
+        if not exe:
             continue
-        seen_exe.add(norm)
-        envs.append(info)
+        try:
+            norm = os.path.normcase(os.path.realpath(os.path.abspath(exe))) if os.name == "nt" else os.path.realpath(os.path.abspath(exe))
+        except OSError:
+            norm = exe
+        if norm in seen:
+            continue
+        seen.add(norm)
+        result.append(info)
+    return result
+
+
+def _register_environments(envs: List[Dict[str, Any]]) -> None:
+    for info in envs:
+        exe = info["executable"]
         env_id = db.resolve_env_id(exe)
         db.upsert_env({
             "id": env_id,
             "python": exe,
             "version": info["version"],
             "prefix": info["prefix"],
-            "site_packages": info["site_packages"],
+            "site_packages": info.get("site_packages", ""),
         })
+
+
+def detect_environments(refresh: bool = False) -> List[Dict[str, Any]]:
+    """Detects and registers all discovered environments in the GPDS database.
+
+    Results are cached under GPDS_HOME/metadata for six hours so repeated setup
+    runs do not spawn one Python subprocess per interpreter. A missing interpreter
+    invalidates the cache immediately; pass refresh=True to force a new scan.
+    """
+    paths.ensure_dirs()
+
+    envs: List[Dict[str, Any]] = []
+    use_cache = not refresh and os.environ.get("GPDS_DISABLE_ENV_CACHE") != "1"
+    if use_cache:
+        cached = _load_scan_cache()
+        if cached and _cache_is_valid(cached):
+            envs = cached["environments"]
+
+    if not envs:
+        candidates = scan_common()
+        if candidates:
+            workers = min(_MAX_PROBE_WORKERS, len(candidates))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                infos = list(pool.map(_safe_probe, candidates))
+            envs = _dedupe_probed(infos)
+        _write_scan_cache(envs)
+
+    _register_environments(envs)
     return envs
 
 

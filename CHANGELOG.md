@@ -11,6 +11,12 @@
 - SQLite WAL mode and busy timeout for safe concurrent operations.
 - Full Windows Registry backup and restore during setup and uninstallation.
 
+### Performance
+- `gpds setup` now scans only bounded interpreter roots, probes interpreters in parallel, and caches environment discovery for six hours (`--refresh` forces a rescan).
+- `gpds doctor` and `gpds verify` use an incremental verification cache keyed by file names, sizes, and mtimes; unchanged packages no longer re-read gigabytes from disk.
+- Full verification re-hashes packages in parallel and records fingerprints for subsequent fast runs.
+- Hardware/CUDA detection runs its NVIDIA queries concurrently and caches the profile for six hours.
+
 ### Fixed
 - Fixed UTF-8 BOM (`\ufeff`) handling that caused requirement lines from PowerShell files to be ignored.
 - Fixed string version comparison bug by introducing standard semantic version comparisons.

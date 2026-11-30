@@ -46,6 +46,14 @@ def _schema_init(conn):
             package TEXT,
             version TEXT,
             build TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS verification_cache (
+            package TEXT,
+            version TEXT,
+            build TEXT,
+            fingerprint TEXT,
+            verified_hash TEXT,
+            verified_at REAL,
+            PRIMARY KEY (package, version, build))""")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_packages_name ON packages (name)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_packages_nvb ON packages (name, version, build)")
@@ -108,8 +116,16 @@ def repair_database():
                     ).fetchone()
                     if exists:
                         conn.execute("DELETE FROM packages WHERE id=?", (pid,))
+                        conn.execute(
+                            "DELETE FROM verification_cache WHERE package=? AND version=? AND build=?",
+                            (raw_name, ver, bld),
+                        )
                     else:
                         conn.execute("UPDATE packages SET name=? WHERE id=?", (cname, pid))
+                        conn.execute(
+                            "UPDATE verification_cache SET package=? WHERE package=? AND version=? AND build=?",
+                            (cname, raw_name, ver, bld),
+                        )
     finally:
         conn.close()
 
@@ -180,6 +196,25 @@ def upsert_package(rec):
                     rec.get("created", time.time()),
                 ),
             )
+            fingerprint = rec.get("fingerprint")
+            if fingerprint:
+                conn.execute(
+                    """INSERT INTO verification_cache
+                       (package, version, build, fingerprint, verified_hash, verified_at)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(package, version, build) DO UPDATE SET
+                           fingerprint=excluded.fingerprint,
+                           verified_hash=excluded.verified_hash,
+                           verified_at=excluded.verified_at""",
+                    (
+                        cname,
+                        str(rec["version"]),
+                        rec.get("build", "default"),
+                        fingerprint,
+                        rec.get("hash"),
+                        time.time(),
+                    ),
+                )
     finally:
         conn.close()
 
@@ -193,8 +228,50 @@ def delete_package(name, version, build="default"):
                 "DELETE FROM packages WHERE name=? AND version=? AND build=?",
                 (cname, str(version), build),
             )
+            conn.execute(
+                "DELETE FROM verification_cache WHERE package=? AND version=? AND build=?",
+                (cname, str(version), build),
+            )
     finally:
         conn.close()
+
+
+def get_verification_map():
+    """Returns {(package, version, build): (fingerprint, verified_hash)}."""
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT package, version, build, fingerprint, verified_hash FROM verification_cache"
+        ).fetchall()
+        return {(r[0], r[1], r[2]): (r[3], r[4]) for r in rows}
+    finally:
+        conn.close()
+
+
+def set_verifications(entries):
+    """Bulk-updates the incremental verification cache in a single transaction."""
+    if not entries:
+        return
+    now = time.time()
+    conn = connect()
+    try:
+        with conn:
+            conn.executemany(
+                """INSERT INTO verification_cache
+                   (package, version, build, fingerprint, verified_hash, verified_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(package, version, build) DO UPDATE SET
+                       fingerprint=excluded.fingerprint,
+                       verified_hash=excluded.verified_hash,
+                       verified_at=excluded.verified_at""",
+                [(name, version, build, fp, digest, now) for name, version, build, fp, digest in entries],
+            )
+    finally:
+        conn.close()
+
+
+def set_verification(name, version, build, fingerprint, verified_hash):
+    set_verifications([(canonicalize_name(name), str(version), build, fingerprint, verified_hash)])
 
 
 def list_envs():

@@ -43,9 +43,9 @@ pip uninstall requests
 ### Diagnostics & Management
 
 - `gpds status`: Display storage statistics, active Python, and GPU status.
-- `gpds doctor`: Execute comprehensive health checks.
+- `gpds doctor [--full]`: Execute comprehensive health checks; `--full` refreshes hardware and re-hashes every package.
 - `gpds inspect`: Display resolved dependency closure for current directory.
-- `gpds verify`: Verify SHA-256 hashes of all stored packages.
+- `gpds verify [--full]`: Verify stored packages. Incremental by default; `--full` re-hashes every byte.
 - `gpds storage`: Show detailed disk space consumption.
 - `gpds prune [--dry-run]`: Remove packages with zero active references.
 - `gpds cache clean`: Empty temporary download cache.

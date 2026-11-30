@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from . import __version__, db, environments, paths, store
@@ -126,8 +127,11 @@ def cmd_setup(args):
 
     db.connect().close()
     try:
-        environments.detect_environments()
-        print("Discovered and registered local Python environments.")
+        if getattr(args, "refresh", False):
+            envs = environments.detect_environments(refresh=True)
+        else:
+            envs = environments.detect_environments()
+        print(f"Environment registry ready ({len(envs)} interpreter(s)).")
     except Exception as e:
         print(f"Notice during environment scan: {e}")
 
@@ -173,6 +177,7 @@ def cmd_doctor(args):
     """Runs a complete diagnostic suite and outputs a structured health report."""
     print("=== Running GPDS Doctor Diagnostics ===\n")
     all_ok = True
+    full = bool(getattr(args, "full", False))
 
     for name, p in [("Home", paths.home()), ("Store", paths.store_root()), ("Cache", paths.cache_root()), ("Database Dir", paths.db_path().parent)]:
         if p.exists():
@@ -197,9 +202,18 @@ def cmd_doctor(args):
         all_ok = False
 
     try:
-        issues = store.verify_store()
+        package_rows = db.list_packages()
+        mode = "full re-hash" if full else "incremental"
+        print(f"[ .. ] Verifying {len(package_rows)} stored packages ({mode})...", flush=True)
+        stats = {}
+        started = time.perf_counter()
+        issues = store.verify_store(full=full, stats=stats)
+        elapsed = time.perf_counter() - started
         if not issues:
-            print(f"[PASS] All {len(db.list_packages())} package files and SHA-256 hashes verified on disk.")
+            print(
+                f"[PASS] All {len(package_rows)} package files verified on disk "
+                f"({stats.get('hashed', 0)} hashed, {stats.get('reused', 0)} unchanged, {elapsed:.2f}s)."
+            )
         else:
             print(f"[FAIL] Found {len(issues)} package verification problem(s):")
             for iss in issues:
@@ -229,7 +243,7 @@ def cmd_doctor(args):
     else:
         print("[WARN] 'uv' not found in PATH. Package installations fall back to python -m pip.")
 
-    prof = get_hardware_profile()
+    prof = get_hardware_profile(refresh=full)
     if prof["gpu"]["has_gpu"]:
         print(f"[PASS] NVIDIA GPU acceleration: {prof['gpu']['gpu_name']}")
     else:
@@ -434,12 +448,17 @@ def cmd_list(args):
 
 def cmd_environments(args):
     """Lists detected and registered Python environments."""
-    envs = environments.detect_environments()
+    if getattr(args, "refresh", False):
+        envs = environments.detect_environments(refresh=True)
+    else:
+        envs = environments.detect_environments()
     if not envs:
         print("No environments detected.")
         return 0
     for e in envs:
-        status = "Integrated (.pth)" if environments.is_integrated(e["python"]) else "Available"
+        site_packages = e.get("site_packages") or ""
+        integrated = bool(site_packages) and (Path(site_packages) / "gpds.pth").exists()
+        status = "Integrated (.pth)" if integrated else "Available"
         print(f"{e['python']}  {e['version']}  [{status}]")
     return 0
 
@@ -533,9 +552,17 @@ def cmd_cache_clean(args):
 
 def cmd_verify(args):
     """Verifies SHA-256 hashes of all packages in the store."""
-    bad = store.verify_store()
+    full = bool(getattr(args, "full", False))
+    stats = {}
+    started = time.perf_counter()
+    bad = store.verify_store(full=full, stats=stats)
+    elapsed = time.perf_counter() - started
     if not bad:
-        print(f"All {len(db.list_packages())} stored packages verified successfully (integrity: OK).")
+        mode = "full" if full else "incremental"
+        print(
+            f"All {stats.get('total', 0)} stored packages verified successfully "
+            f"({mode}: {stats.get('hashed', 0)} hashed, {stats.get('reused', 0)} unchanged, {elapsed:.2f}s)."
+        )
         return 0
     for b in bad:
         print("INTEGRITY ISSUE:", b)
@@ -547,9 +574,13 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("setup", help="Configure GPDS persistent environment integration").set_defaults(func=cmd_setup)
+    p = sub.add_parser("setup", help="Configure GPDS persistent environment integration")
+    p.add_argument("--refresh", action="store_true", help="Force a fresh Python interpreter scan")
+    p.set_defaults(func=cmd_setup)
     sub.add_parser("status", help="Show GPDS operational status").set_defaults(func=cmd_status)
-    sub.add_parser("doctor", help="Run comprehensive health diagnostics").set_defaults(func=cmd_doctor)
+    p = sub.add_parser("doctor", help="Run comprehensive health diagnostics")
+    p.add_argument("--full", action="store_true", help="Re-hash every stored package instead of incremental verification")
+    p.set_defaults(func=cmd_doctor)
     sub.add_parser("repair", help="Repair broken configuration or hooks").set_defaults(func=cmd_repair)
     sub.add_parser("disable", help="Disable GPDS in terminal sessions").set_defaults(func=cmd_disable)
 
@@ -579,7 +610,9 @@ def main(argv=None):
     p.add_argument("name", nargs="?", help="Filter by package name")
     p.set_defaults(func=cmd_list)
 
-    sub.add_parser("environments", help="List discovered Python environments").set_defaults(func=cmd_environments)
+    p = sub.add_parser("environments", help="List discovered Python environments")
+    p.add_argument("--refresh", action="store_true", help="Force a fresh Python interpreter scan")
+    p.set_defaults(func=cmd_environments)
 
     p = sub.add_parser("integrate", help="Integrate GPDS into target environment")
     p.add_argument("target", nargs="?", help="Target venv or python path")
@@ -597,7 +630,9 @@ def main(argv=None):
     csub = p.add_subparsers(dest="cache_cmd", required=True)
     csub.add_parser("clean", help="Clean staging cache").set_defaults(func=cmd_cache_clean)
 
-    sub.add_parser("verify", help="Verify package file hashes").set_defaults(func=cmd_verify)
+    p = sub.add_parser("verify", help="Verify package file hashes")
+    p.add_argument("--full", action="store_true", help="Re-hash every stored package instead of incremental verification")
+    p.set_defaults(func=cmd_verify)
 
     args = parser.parse_args(argv)
     paths.ensure_dirs()
