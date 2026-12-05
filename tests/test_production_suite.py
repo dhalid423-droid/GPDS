@@ -63,6 +63,10 @@ class GPDSTestIsolatedBase(unittest.TestCase):
         self.gpds_home = self.tmp / "gpds_home"
         self.gpds_home.mkdir(parents=True, exist_ok=True)
         self._old_home = os.environ.get("GPDS_HOME")
+        # Some subprocess tests (for example `gpds repair`) write the real
+        # user PYTHONPATH. Snapshot it here so tearDown can undo that.
+        from gpds import cli
+        self._old_user_pythonpath = cli._get_user_pythonpath()
         os.environ["GPDS_HOME"] = str(self.gpds_home)
         paths.ensure_dirs()
         # Copy gpds package into isolated GPDS_HOME for clean subprocesses
@@ -76,6 +80,12 @@ class GPDSTestIsolatedBase(unittest.TestCase):
             os.environ.pop("GPDS_HOME", None)
         else:
             os.environ["GPDS_HOME"] = self._old_home
+        # Undo any persistent PYTHONPATH change made by subprocess tests.
+        try:
+            from gpds import cli
+            cli._set_user_pythonpath(self._old_user_pythonpath)
+        except Exception:
+            pass
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_isolated_py(self, args, cwd=None, use_pythonpath=True, extra_env=None, exe=None):
