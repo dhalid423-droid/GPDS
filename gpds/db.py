@@ -1,17 +1,39 @@
+import contextlib
+import json
 import os
 import shutil
 import sqlite3
 import time
 import uuid
 from pathlib import Path
+from typing import List
 from . import paths
 from .pep440 import canonicalize_name
 
+SCHEMA_VERSION = 3
+
+_PACKAGE_EXTRA_COLUMNS = (
+    ("abi_tag", "TEXT"),
+    ("platform_tag", "TEXT"),
+    ("cuda_tag", "TEXT"),
+    ("wheel_tags", "TEXT"),
+    ("requires_dist", "TEXT"),
+    ("provides_extra", "TEXT"),
+    ("size_bytes", "INTEGER"),
+    ("install_status", "TEXT DEFAULT 'ready'"),
+    ("wheel_sha256", "TEXT"),
+    ("dedup_bytes", "INTEGER DEFAULT 0"),
+)
+
 
 def _schema_init(conn):
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA synchronous=NORMAL")
+    ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    if ver >= SCHEMA_VERSION:
+        return
+
+    conn.execute("PRAGMA journal_mode=WAL")
     with conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS packages (
             id TEXT PRIMARY KEY,
@@ -21,7 +43,17 @@ def _schema_init(conn):
             store_path TEXT,
             hash TEXT,
             python_requires TEXT,
-            created REAL)""")
+            created REAL,
+            abi_tag TEXT,
+            platform_tag TEXT,
+            cuda_tag TEXT,
+            wheel_tags TEXT,
+            requires_dist TEXT,
+            provides_extra TEXT,
+            size_bytes INTEGER,
+            install_status TEXT DEFAULT 'ready',
+            wheel_sha256 TEXT,
+            dedup_bytes INTEGER DEFAULT 0)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS environments (
             id TEXT PRIMARY KEY,
             python TEXT,
@@ -29,12 +61,6 @@ def _schema_init(conn):
             prefix TEXT,
             site_packages TEXT,
             registered REAL)""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS mappings (
-            env_id TEXT,
-            package TEXT,
-            version TEXT,
-            build TEXT,
-            store_path TEXT)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS env_packages (
             env_id TEXT,
             package TEXT,
@@ -46,6 +72,32 @@ def _schema_init(conn):
             package TEXT,
             version TEXT,
             build TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY,
+            root_path TEXT,
+            name TEXT,
+            manifest_type TEXT,
+            updated_at REAL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS project_packages (
+            project_id TEXT,
+            package TEXT,
+            version TEXT,
+            build TEXT,
+            store_path TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS project_references (
+            project_id TEXT,
+            package TEXT,
+            version TEXT,
+            build TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS process_leases (
+            lease_id TEXT PRIMARY KEY,
+            pid INTEGER,
+            project_id TEXT,
+            package TEXT,
+            version TEXT,
+            build TEXT,
+            started_at REAL,
+            heartbeat_at REAL)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS verification_cache (
             package TEXT,
             version TEXT,
@@ -55,11 +107,26 @@ def _schema_init(conn):
             verified_at REAL,
             PRIMARY KEY (package, version, build))""")
 
+        # Migrate existing v1/v2 packages table cleanly without data loss
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(packages)").fetchall()
+        }
+        for col_name, col_type in _PACKAGE_EXTRA_COLUMNS:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE packages ADD COLUMN {col_name} {col_type}")
+
         conn.execute("CREATE INDEX IF NOT EXISTS idx_packages_name ON packages (name)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_packages_nvb ON packages (name, version, build)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_package_refs ON package_references (env_id, package, version, build)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_env_pkgs ON env_packages (env_id, package)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_package_references_pkg ON package_references (package, version, build)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_packages_status ON packages (install_status)")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_project_refs ON project_references (project_id, package, version, build)")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_project_pkgs ON project_packages (project_id, package)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_project_refs_pkg ON project_references (package, version, build)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leases_pid ON process_leases (pid)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_leases_pkg ON process_leases (package, version, build)")
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def connect():
@@ -71,6 +138,16 @@ def connect():
         conn.close()
         raise
     return conn
+
+
+@contextlib.contextmanager
+def session():
+    """Context manager for reusing a single SQLite connection across multiple operations."""
+    conn = connect()
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def repair_database():
@@ -173,18 +250,40 @@ def get_package(name, version, build="default"):
         conn.close()
 
 
+def _json_col(val) -> str:
+    if val is None:
+        return "[]"
+    if isinstance(val, str):
+        return val
+    return json.dumps(list(val))
+
+
 def upsert_package(rec):
     cname = canonicalize_name(rec["name"])
     conn = connect()
     try:
         with conn:
             conn.execute(
-                """INSERT INTO packages (id, name, version, build, store_path, hash, python_requires, created)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO packages (
+                       id, name, version, build, store_path, hash, python_requires, created,
+                       abi_tag, platform_tag, cuda_tag, wheel_tags, requires_dist,
+                       provides_extra, size_bytes, install_status, wheel_sha256, dedup_bytes
+                   )
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(name, version, build) DO UPDATE SET
                        store_path=excluded.store_path,
                        hash=excluded.hash,
-                       python_requires=excluded.python_requires""",
+                       python_requires=excluded.python_requires,
+                       abi_tag=COALESCE(excluded.abi_tag, packages.abi_tag),
+                       platform_tag=COALESCE(excluded.platform_tag, packages.platform_tag),
+                       cuda_tag=COALESCE(excluded.cuda_tag, packages.cuda_tag),
+                       wheel_tags=COALESCE(excluded.wheel_tags, packages.wheel_tags),
+                       requires_dist=COALESCE(excluded.requires_dist, packages.requires_dist),
+                       provides_extra=COALESCE(excluded.provides_extra, packages.provides_extra),
+                       size_bytes=COALESCE(excluded.size_bytes, packages.size_bytes),
+                       install_status=COALESCE(excluded.install_status, 'ready'),
+                       wheel_sha256=COALESCE(excluded.wheel_sha256, packages.wheel_sha256),
+                       dedup_bytes=COALESCE(excluded.dedup_bytes, packages.dedup_bytes)""",
                 (
                     rec["id"],
                     cname,
@@ -194,6 +293,16 @@ def upsert_package(rec):
                     rec.get("hash"),
                     rec.get("python_requires"),
                     rec.get("created", time.time()),
+                    rec.get("abi_tag"),
+                    rec.get("platform_tag"),
+                    rec.get("cuda_tag"),
+                    _json_col(rec.get("wheel_tags")) if "wheel_tags" in rec else None,
+                    _json_col(rec.get("requires_dist")) if "requires_dist" in rec else None,
+                    _json_col(rec.get("provides_extra")) if "provides_extra" in rec else None,
+                    rec.get("size_bytes"),
+                    rec.get("install_status", "ready"),
+                    rec.get("wheel_sha256"),
+                    rec.get("dedup_bytes", 0),
                 ),
             )
             fingerprint = rec.get("fingerprint")
@@ -215,6 +324,42 @@ def upsert_package(rec):
                         time.time(),
                     ),
                 )
+    finally:
+        conn.close()
+
+
+def get_packages_for_resolver():
+    """Returns full indexed package rows for zero-disk-I/O dependency resolution."""
+    conn = connect()
+    try:
+        return conn.execute(
+            """SELECT name, version, build, store_path, python_requires,
+                      wheel_tags, requires_dist, provides_extra, cuda_tag,
+                      abi_tag, platform_tag
+               FROM packages
+               WHERE install_status IS NULL OR install_status='ready'"""
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_package_details(name_filter=None):
+    """Returns extended package rows including size_bytes and cuda_tag."""
+    conn = connect()
+    try:
+        if name_filter:
+            cname = canonicalize_name(name_filter)
+            return conn.execute(
+                """SELECT name, version, build, store_path, hash, python_requires, created,
+                          abi_tag, platform_tag, cuda_tag, size_bytes
+                   FROM packages WHERE name=? ORDER BY name, version""",
+                (cname,),
+            ).fetchall()
+        return conn.execute(
+            """SELECT name, version, build, store_path, hash, python_requires, created,
+                      abi_tag, platform_tag, cuda_tag, size_bytes
+               FROM packages ORDER BY name, version"""
+        ).fetchall()
     finally:
         conn.close()
 
@@ -377,12 +522,22 @@ def remove_reference(env_id, name, version, build="default"):
 
 def reference_count(name, version, build="default"):
     cname = canonicalize_name(name)
+    reap_dead_leases()
     conn = connect()
     try:
-        return conn.execute(
+        env_cnt = conn.execute(
             "SELECT COUNT(*) FROM package_references WHERE package=? AND version=? AND build=?",
             (cname, str(version), build),
         ).fetchone()[0]
+        proj_cnt = conn.execute(
+            "SELECT COUNT(*) FROM project_references WHERE package=? AND version=? AND build=?",
+            (cname, str(version), build),
+        ).fetchone()[0]
+        lease_cnt = conn.execute(
+            "SELECT COUNT(DISTINCT pid) FROM process_leases WHERE package=? AND version=? AND build=?",
+            (cname, str(version), build),
+        ).fetchone()[0]
+        return env_cnt + proj_cnt + lease_cnt
     finally:
         conn.close()
 
@@ -407,6 +562,10 @@ def remove_all_references_for_package(name, version, build="default"):
         with conn:
             conn.execute(
                 "DELETE FROM package_references WHERE package=? AND version=? AND build=?",
+                (cname, str(version), build),
+            )
+            conn.execute(
+                "DELETE FROM project_references WHERE package=? AND version=? AND build=?",
                 (cname, str(version), build),
             )
     finally:
@@ -453,14 +612,422 @@ def get_env_packages(env_id):
 
 
 def get_unreferenced_packages():
-    """Returns packages in the store that have 0 active references."""
+    """Returns packages in the store that have 0 env, project, and live process lease references."""
+    reap_dead_leases()
     conn = connect()
     try:
         return conn.execute("""
             SELECT p.name, p.version, p.build, p.store_path
             FROM packages p
             LEFT JOIN package_references r ON p.name=r.package AND p.version=r.version AND p.build=r.build
-            WHERE r.env_id IS NULL
+            LEFT JOIN project_references pr ON p.name=pr.package AND p.version=pr.version AND p.build=pr.build
+            LEFT JOIN process_leases l ON p.name=l.package AND p.version=l.version AND p.build=l.build
+            WHERE r.env_id IS NULL AND pr.project_id IS NULL AND l.lease_id IS NULL
         """).fetchall()
     finally:
         conn.close()
+
+
+def get_reference_counts_map():
+    """Returns {(package, version, build): total_ref_count} across envs, projects, and live leases."""
+    reap_dead_leases()
+    counts = {}
+    conn = connect()
+    try:
+        for sql in (
+            "SELECT package, version, build, COUNT(*) FROM package_references GROUP BY package, version, build",
+            "SELECT package, version, build, COUNT(*) FROM project_references GROUP BY package, version, build",
+            "SELECT package, version, build, COUNT(DISTINCT pid) FROM process_leases GROUP BY package, version, build",
+        ):
+            for pkg, ver, bld, cnt in conn.execute(sql).fetchall():
+                k = (pkg, ver, bld)
+                counts[k] = counts.get(k, 0) + cnt
+        return counts
+    finally:
+        conn.close()
+
+
+def bind_env_packages_batch(env_id: str, items):
+    """Atomically binds multiple (name, version, build, store_path) items to env_id,
+    replacing stale references for upgraded packages in a single transaction."""
+    if not items:
+        return
+    conn = connect()
+    try:
+        with conn:
+            existing = {
+                canonicalize_name(r[0]): (r[1], r[2])
+                for r in conn.execute(
+                    "SELECT package, version, build FROM env_packages WHERE env_id=?",
+                    (env_id,),
+                ).fetchall()
+            }
+            for item in items:
+                cname = canonicalize_name(item["name"])
+                ver = str(item["version"])
+                bld = item.get("build", "default")
+                sp = item["store_path"]
+                old = existing.get(cname)
+                if old and old != (ver, bld):
+                    conn.execute(
+                        "DELETE FROM package_references WHERE env_id=? AND package=? AND version=? AND build=?",
+                        (env_id, cname, old[0], old[1]),
+                    )
+                conn.execute(
+                    "INSERT OR IGNORE INTO package_references (env_id, package, version, build) VALUES (?, ?, ?, ?)",
+                    (env_id, cname, ver, bld),
+                )
+                conn.execute(
+                    """INSERT INTO env_packages (env_id, package, version, build, store_path)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(env_id, package) DO UPDATE SET
+                           version=excluded.version,
+                           build=excluded.build,
+                           store_path=excluded.store_path""",
+                    (env_id, cname, ver, bld, sp),
+                )
+                existing[cname] = (ver, bld)
+    finally:
+        conn.close()
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Checks whether a process ID is currently alive on Windows or POSIX."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                err = kernel32.GetLastError()
+                # Access denied means process exists under another token; invalid param means gone
+                return err == 5
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def reap_dead_leases() -> int:
+    """Removes process leases whose owning PID has terminated (crash recovery)."""
+    conn = connect()
+    try:
+        rows = conn.execute("SELECT DISTINCT pid FROM process_leases").fetchall()
+        dead_pids = [r[0] for r in rows if not is_pid_alive(r[0])]
+        if not dead_pids:
+            return 0
+        with conn:
+            placeholders = ",".join("?" for _ in dead_pids)
+            cur = conn.execute(f"DELETE FROM process_leases WHERE pid IN ({placeholders})", dead_pids)
+            return cur.rowcount
+    finally:
+        conn.close()
+
+
+def acquire_leases(pid: int, project_id: str, items) -> List[str]:
+    """Acquires active process leases for a list of (name, version, build) items."""
+    if not items:
+        return []
+    now = time.time()
+    lease_ids = []
+    rows = []
+    for item in items:
+        lid = str(uuid.uuid4())
+        lease_ids.append(lid)
+        rows.append((
+            lid,
+            int(pid),
+            str(project_id or ""),
+            canonicalize_name(item["name"]),
+            str(item["version"]),
+            item.get("build", "default"),
+            now,
+            now,
+        ))
+    conn = connect()
+    try:
+        with conn:
+            conn.executemany(
+                """INSERT INTO process_leases
+                   (lease_id, pid, project_id, package, version, build, started_at, heartbeat_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                rows,
+            )
+        return lease_ids
+    finally:
+        conn.close()
+
+
+def release_leases(pid: int = None, lease_ids=None) -> int:
+    """Releases active leases by PID or explicit lease_ids."""
+    conn = connect()
+    try:
+        with conn:
+            if lease_ids:
+                placeholders = ",".join("?" for _ in lease_ids)
+                cur = conn.execute(
+                    f"DELETE FROM process_leases WHERE lease_id IN ({placeholders})",
+                    list(lease_ids),
+                )
+                return cur.rowcount
+            if pid is not None:
+                cur = conn.execute("DELETE FROM process_leases WHERE pid=?", (int(pid),))
+                return cur.rowcount
+        return 0
+    finally:
+        conn.close()
+
+
+def list_active_leases():
+    """Returns live process leases after reaping dead PIDs."""
+    reap_dead_leases()
+    conn = connect()
+    try:
+        return conn.execute(
+            """SELECT lease_id, pid, project_id, package, version, build, started_at, heartbeat_at
+               FROM process_leases ORDER BY started_at DESC"""
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def has_active_lease(name: str, version: str, build: str = "default") -> bool:
+    reap_dead_leases()
+    cname = canonicalize_name(name)
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM process_leases WHERE package=? AND version=? AND build=? LIMIT 1",
+            (cname, str(version), build),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def resolve_project_id(root_path: str) -> str:
+    norm = os.path.normcase(os.path.abspath(root_path)) if os.name == "nt" else os.path.abspath(root_path)
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"project://{norm}"))
+
+
+def upsert_project(root_path: str, name: str = None, manifest_type: str = "gpds.toml") -> str:
+    abs_root = os.path.abspath(root_path)
+    pid = resolve_project_id(abs_root)
+    proj_name = name or Path(abs_root).name
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO projects (id, root_path, name, manifest_type, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       root_path=excluded.root_path,
+                       name=excluded.name,
+                       manifest_type=excluded.manifest_type,
+                       updated_at=excluded.updated_at""",
+                (pid, abs_root, proj_name, manifest_type, time.time()),
+            )
+        return pid
+    finally:
+        conn.close()
+
+
+def bind_project_packages_batch(root_path: str, items, project_name: str = None, manifest_type: str = "gpds.toml") -> str:
+    """Atomically binds packages to a project in project_references and project_packages."""
+    pid = upsert_project(root_path, name=project_name, manifest_type=manifest_type)
+    if not items:
+        return pid
+    conn = connect()
+    try:
+        with conn:
+            existing = {
+                canonicalize_name(r[0]): (r[1], r[2])
+                for r in conn.execute(
+                    "SELECT package, version, build FROM project_packages WHERE project_id=?",
+                    (pid,),
+                ).fetchall()
+            }
+            for item in items:
+                cname = canonicalize_name(item["name"])
+                ver = str(item["version"])
+                bld = item.get("build", "default")
+                sp = item["store_path"]
+                old = existing.get(cname)
+                if old and old != (ver, bld):
+                    conn.execute(
+                        "DELETE FROM project_references WHERE project_id=? AND package=? AND version=? AND build=?",
+                        (pid, cname, old[0], old[1]),
+                    )
+                conn.execute(
+                    "INSERT OR IGNORE INTO project_references (project_id, package, version, build) VALUES (?, ?, ?, ?)",
+                    (pid, cname, ver, bld),
+                )
+                conn.execute(
+                    """INSERT INTO project_packages (project_id, package, version, build, store_path)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(project_id, package) DO UPDATE SET
+                           version=excluded.version,
+                           build=excluded.build,
+                           store_path=excluded.store_path""",
+                    (pid, cname, ver, bld, sp),
+                )
+                existing[cname] = (ver, bld)
+        return pid
+    finally:
+        conn.close()
+
+
+def unbind_project_package(root_path: str, name: str):
+    """Unbinds a package from a single project without affecting other projects or envs."""
+    pid = resolve_project_id(root_path)
+    cname = canonicalize_name(name)
+    conn = connect()
+    try:
+        with conn:
+            rows = conn.execute(
+                "SELECT version, build FROM project_packages WHERE project_id=? AND package=?",
+                (pid, cname),
+            ).fetchall()
+            conn.execute("DELETE FROM project_packages WHERE project_id=? AND package=?", (pid, cname))
+            conn.execute("DELETE FROM project_references WHERE project_id=? AND package=?", (pid, cname))
+            return rows
+    finally:
+        conn.close()
+
+
+def get_project_packages(root_path: str):
+    pid = resolve_project_id(root_path)
+    conn = connect()
+    try:
+        return conn.execute(
+            "SELECT package, version, build, store_path FROM project_packages WHERE project_id=?",
+            (pid,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def list_projects():
+    conn = connect()
+    try:
+        return conn.execute(
+            "SELECT id, root_path, name, manifest_type, updated_at FROM projects ORDER BY updated_at DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_storage_analytics():
+    """Returns detailed storage, deduplication, sharing, and reclaimable metrics."""
+    reap_dead_leases()
+    conn = connect()
+    try:
+        pkg_rows = conn.execute(
+            "SELECT name, version, build, store_path, COALESCE(size_bytes, 0), COALESCE(dedup_bytes, 0) FROM packages"
+        ).fetchall()
+        env_ref_rows = conn.execute(
+            "SELECT package, version, build, COUNT(*) FROM package_references GROUP BY package, version, build"
+        ).fetchall()
+        proj_ref_rows = conn.execute(
+            "SELECT package, version, build, COUNT(*) FROM project_references GROUP BY package, version, build"
+        ).fetchall()
+        lease_rows = conn.execute(
+            "SELECT package, version, build, COUNT(DISTINCT pid) FROM process_leases GROUP BY package, version, build"
+        ).fetchall()
+        projects = conn.execute(
+            """SELECT p.id, p.root_path, p.name, COUNT(pr.package)
+               FROM projects p
+               LEFT JOIN project_references pr ON p.id = pr.project_id
+               GROUP BY p.id"""
+        ).fetchall()
+        envs = conn.execute("SELECT COUNT(*) FROM environments").fetchone()[0]
+    finally:
+        conn.close()
+
+    env_map = {(r[0], r[1], r[2]): r[3] for r in env_ref_rows}
+    proj_map = {(r[0], r[1], r[2]): r[3] for r in proj_ref_rows}
+    lease_map = {(r[0], r[1], r[2]): r[3] for r in lease_rows}
+
+    total_logical_pkg_bytes = 0
+    total_dedup_saved = 0
+    shared_bytes = 0
+    unique_pkg_bytes = 0
+    naive_duplicated_bytes = 0
+    unused_packages = []
+    reclaimable_bytes = 0
+    by_version = []
+
+    for name, ver, bld, sp, sz, dedup in pkg_rows:
+        key = (name, ver, bld)
+        if not sz and sp and Path(sp).exists():
+            try:
+                sz = sum(f.stat().st_size for f in Path(sp).rglob("*") if f.is_file())
+            except OSError:
+                sz = 0
+        e_cnt = env_map.get(key, 0)
+        p_cnt = proj_map.get(key, 0)
+        l_cnt = lease_map.get(key, 0)
+        static_refs = e_cnt + p_cnt
+        total_refs = static_refs + l_cnt
+
+        total_logical_pkg_bytes += sz
+        total_dedup_saved += dedup
+        effective_consumers = max(1, static_refs)
+        naive_duplicated_bytes += sz * (static_refs if static_refs > 0 else 1)
+
+        if static_refs >= 2:
+            shared_bytes += sz
+        elif static_refs == 1:
+            unique_pkg_bytes += sz
+
+        if total_refs == 0:
+            unused_packages.append((name, ver, bld, sz))
+            reclaimable_bytes += max(0, sz - dedup)
+
+        by_version.append({
+            "name": name,
+            "version": ver,
+            "build": bld,
+            "size_bytes": sz,
+            "dedup_bytes": dedup,
+            "env_refs": e_cnt,
+            "project_refs": p_cnt,
+            "active_leases": l_cnt,
+        })
+
+    actual_store_bytes = max(0, total_logical_pkg_bytes - total_dedup_saved)
+    duplicate_avoided = max(0, naive_duplicated_bytes - actual_store_bytes)
+
+    return {
+        "total_logical_bytes": total_logical_pkg_bytes,
+        "actual_store_bytes": actual_store_bytes,
+        "dedup_saved_bytes": total_dedup_saved,
+        "unique_package_bytes": unique_pkg_bytes,
+        "shared_package_bytes": shared_bytes,
+        "duplicate_avoided_bytes": duplicate_avoided,
+        "reclaimable_bytes": reclaimable_bytes,
+        "package_count": len(pkg_rows),
+        "env_count": envs,
+        "project_count": len(projects),
+        "projects": projects,
+        "unused_packages": unused_packages,
+        "by_version": by_version,
+    }

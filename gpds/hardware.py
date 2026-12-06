@@ -181,6 +181,74 @@ def get_nvidia_gpu_info(refresh: bool = False) -> Dict[str, Any]:
     _NVIDIA_GPU_CACHE = result
     return dict(result)
 
+OFFICIAL_PYTORCH_CUDA_BUILDS = ("cu128", "cu126", "cu124", "cu121", "cu118")
+
+
+def parse_cuda_tag(build_or_tag: str) -> Optional[Tuple[int, int]]:
+    """Parses a CUDA tag like 'cu124' or 'cp314-win_amd64-cu124' into (major, minor)."""
+    if not build_or_tag:
+        return None
+    m = re.search(r"(?:^|-)cu(\d{2})(\d+)$", build_or_tag.strip().lower())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def extract_cuda_variant(build_or_tag: str) -> Optional[str]:
+    """Extracts 'cu124' or 'cpu' from a build string if present."""
+    if not build_or_tag:
+        return None
+    low = build_or_tag.strip().lower()
+    m = re.search(r"(?:^|-)(cu\d{3,4}|cpu)$", low)
+    return m.group(1) if m else None
+
+
+def _parse_cuda_version_str(ver_str: str) -> Optional[Tuple[int, int]]:
+    try:
+        parts = [int(x) for x in str(ver_str).strip().split(".")[:2]]
+        if not parts:
+            return None
+        return parts[0], parts[1] if len(parts) > 1 else 0
+    except Exception:
+        return None
+
+
+def select_recommended_cuda_build(max_cuda_version: Optional[str]) -> str:
+    """Selects the best supported official PyTorch CUDA wheel build from driver capability."""
+    drv_ver = _parse_cuda_version_str(max_cuda_version) if max_cuda_version else None
+    if drv_ver is None:
+        return "cu124"
+    for cand in OFFICIAL_PYTORCH_CUDA_BUILDS:
+        req_ver = parse_cuda_tag(cand)
+        if req_ver and drv_ver >= req_ver:
+            return cand
+    return "cpu"
+
+
+def detect_wheel_cuda_variant(
+    version: str,
+    requires_dist: Optional[list] = None,
+    build_hint: str = "default",
+) -> Optional[str]:
+    """Infers CUDA/CPU variant from wheel version local tag, Requires-Dist, or build hint."""
+    ver_low = str(version or "").lower()
+    m = re.search(r"\+(cu\d{3,4}|cpu)\b", ver_low)
+    if m:
+        return m.group(1)
+
+    hint_var = extract_cuda_variant(build_hint)
+    if hint_var:
+        return hint_var
+
+    if requires_dist:
+        joined = " ".join(str(r).lower() for r in requires_dist)
+        if "nvidia-cuda-runtime-cu12" in joined or "nvidia-cublas-cu12" in joined:
+            return "cu12"
+        if "nvidia-cuda-runtime-cu11" in joined or "nvidia-cublas-cu11" in joined:
+            return "cu11"
+    return None
+
+
 def get_hardware_profile(use_cache: bool = True, refresh: bool = False) -> Dict[str, Any]:
     """Return consolidated CPU/GPU/CUDA hardware profile.
 
@@ -195,33 +263,37 @@ def get_hardware_profile(use_cache: bool = True, refresh: bool = False) -> Dict[
 
     gpu = get_nvidia_gpu_info(refresh=refresh)
     toolkit = get_cuda_toolkit_info(refresh=refresh)
+    rec_build = select_recommended_cuda_build(gpu.get("max_cuda_version")) if gpu.get("has_gpu") else "cpu"
     profile = {
         "gpu": gpu,
         "cuda_toolkit": toolkit,
-        "recommended_build": "cu124" if gpu.get("has_gpu") else "cpu",
+        "recommended_build": rec_build,
     }
     _write_cached_hardware(profile)
     return profile
 
+
 def get_pytorch_index_url(build: str) -> Optional[str]:
     """
     Returns official PyTorch wheel repository URL for the requested build.
-    Builds: 'cpu', 'cu118', 'cu121', 'cu124', 'cu126'
+    Builds: 'cpu', 'cu118', 'cu121', 'cu124', 'cu126', 'cu128', etc.
     """
-    build = build.lower()
-    if build in ("cpu", "default"):
+    variant = extract_cuda_variant(build) or build.lower()
+    if variant in ("cpu", "default"):
         return "https://download.pytorch.org/whl/cpu"
-    if build in ("cu118", "cu121", "cu124", "cu126"):
-        return f"https://download.pytorch.org/whl/{build}"
+    if re.match(r"^cu\d{3,4}$", variant):
+        return f"https://download.pytorch.org/whl/{variant}"
     return None
+
 
 def validate_cuda_build_compatibility(requested_build: str) -> Tuple[bool, str]:
     """
-    Validates whether the requested build (e.g. cu124, cu126) is compatible
-    with the installed NVIDIA GPU and driver.
+    Validates whether the requested build (e.g. cu124, cu126, cp314-win_amd64-cu124)
+    is compatible with the installed NVIDIA GPU and driver.
     """
-    if requested_build in ("cpu", "default"):
-        return True, "CPU build is universally compatible."
+    variant = extract_cuda_variant(requested_build) or requested_build.lower()
+    if variant in ("cpu", "default") or not variant.startswith("cu"):
+        return True, "Build does not require NVIDIA CUDA."
 
     gpu = get_nvidia_gpu_info()
     if not gpu["has_gpu"]:
@@ -231,18 +303,12 @@ def validate_cuda_build_compatibility(requested_build: str) -> Tuple[bool, str]:
     if not max_cuda:
         return True, "GPU detected, but could not determine max CUDA version from driver."
 
-    # Parse requested CUDA version from e.g. 'cu124' -> 12.4
-    m = re.match(r"^cu(\d{2})(\d?)$", requested_build.lower())
-    if m:
-        major = int(m.group(1))
-        minor = int(m.group(2)) if m.group(2) else 0
-        req_val = major + minor / 10.0
-        try:
-            cur_parts = [int(x) for x in max_cuda.split(".")[:2]]
-            cur_val = cur_parts[0] + (cur_parts[1] / 10.0 if len(cur_parts) > 1 else 0)
-            if cur_val < req_val:
-                return False, f"Requested CUDA {req_val} exceeds driver supported CUDA {cur_val}. Update NVIDIA driver."
-        except Exception:
-            pass
+    req_ver = parse_cuda_tag(variant)
+    cur_ver = _parse_cuda_version_str(max_cuda)
+    if req_ver and cur_ver and cur_ver < req_ver:
+        return False, (
+            f"Requested CUDA {req_ver[0]}.{req_ver[1]} exceeds driver supported "
+            f"CUDA {cur_ver[0]}.{cur_ver[1]}. Update NVIDIA driver."
+        )
 
     return True, f"NVIDIA driver supports CUDA {max_cuda}."

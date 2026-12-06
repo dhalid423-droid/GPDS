@@ -12,6 +12,8 @@ __all__ = [
     "hardware",
     "environments",
     "bootstrap",
+    "project",
+    "resolver",
     "pip_hook",
     "cli",
 ]

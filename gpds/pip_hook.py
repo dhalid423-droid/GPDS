@@ -10,8 +10,8 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Set, Tuple
 
-from . import db, store
-from .pep440 import canonicalize_name, parse_version
+from . import db, project, store
+from .pep440 import canonicalize_name, parse_requirement, parse_version
 
 MIN_SUPPORTED_PIP_VERSION = "20.0"
 
@@ -132,6 +132,29 @@ def _should_delegate_to_native_pip(options, args: List[str]) -> bool:
     return False
 
 
+def _is_integrated_venv() -> bool:
+    """Checks if the running interpreter has GPDS .pth integration in its site-packages."""
+    try:
+        import site
+        candidates = []
+        if hasattr(site, "getsitepackages"):
+            candidates.extend(site.getsitepackages())
+        sp = Path(sys.prefix) / ("Lib/site-packages" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
+        candidates.append(str(sp))
+        return any((Path(p) / "gpds.pth").is_file() for p in candidates if p)
+    except Exception:
+        return False
+
+
+def _active_project_root() -> Optional[Path]:
+    env_root = os.environ.get("GPDS_PROJECT_ROOT")
+    if env_root:
+        p = Path(env_root)
+        if p.is_dir():
+            return p.resolve()
+    return project.find_project_root()
+
+
 def patch(pip_module) -> bool:
     """Applies non-destructive runtime patches to pip's InstallCommand and UninstallCommand."""
     if os.environ.get("GPDS_BYPASS_HOOK") == "1" or os.environ.get("GPDS_DISABLE") == "1":
@@ -168,6 +191,12 @@ def patch(pip_module) -> bool:
         if _should_delegate_to_native_pip(options, args):
             return original_install_run(self, options, args)
 
+        proj_root = _active_project_root()
+        integrated_venv = _is_integrated_venv()
+        if proj_root is None and not integrated_venv and os.environ.get("GPDS_FORCE_HOOK") != "1":
+            # Outside GPDS-managed projects and integrated venvs, preserve native pip behavior
+            return original_install_run(self, options, args)
+
         specs, _req_files = parse_install_arguments(args, options)
         if not specs:
             return original_install_run(self, options, args)
@@ -185,41 +214,40 @@ def patch(pip_module) -> bool:
         extra_index = extra_urls[0] if extra_urls else None
         no_deps = bool(getattr(options, "ignore_dependencies", False))
 
-        # Index existing bindings so upgrades clean up stale references cleanly
-        existing_bindings = {
-            canonicalize_name(p[0]): (p[1], p[2]) for p in db.get_env_packages(env_id)
-        }
+        inferred_build = "default"
+        if extra_index and "download.pytorch.org/whl/" in extra_index:
+            tail = extra_index.rstrip("/").rsplit("/", 1)[-1].lower()
+            if tail == "cpu" or re.match(r"^cu\d{3,4}$", tail):
+                inferred_build = tail
 
         installed_records = []
+        batch_items = []
         for spec in specs:
             try:
                 rec = store.install(
                     spec=spec,
                     python=exe,
-                    build="default",
+                    build=inferred_build,
                     extra_index_url=extra_index,
                     no_deps=no_deps,
                 )
                 all_installed = rec.get("installed_all", [rec])
-                for item in all_installed:
-                    name = canonicalize_name(item["name"])
-                    version = item["version"]
-                    p_build = item["build"]
-                    store_p = item["store_path"]
-
-                    old = existing_bindings.get(name)
-                    if old and old != (version, p_build):
-                        db.remove_reference(env_id, name, old[0], old[1])
-
-                    db.add_reference(env_id, name, version, p_build)
-                    db.upsert_env_package(env_id, name, version, p_build, store_p)
-                    existing_bindings[name] = (version, p_build)
-
+                batch_items.extend(all_installed)
                 installed_records.append(rec)
                 print(f"GPDS: Successfully installed {rec['name']}-{rec['version']} [{rec['build']}] -> {rec['store_path']}")
             except Exception as e:
                 sys.stderr.write(f"GPDS install error for '{spec}': {e}\n")
                 return 1
+
+        if batch_items:
+            if proj_root is not None:
+                manifest_type = "gpds.toml" if (proj_root / "gpds.toml").is_file() else "requirements"
+                db.bind_project_packages_batch(str(proj_root), batch_items, manifest_type=manifest_type)
+                if (proj_root / "gpds.toml").is_file():
+                    for rec in installed_records:
+                        project.update_toml_dependency(proj_root, rec["name"], f"=={rec['version']}")
+            if integrated_venv or proj_root is None:
+                db.bind_env_packages_batch(env_id, batch_items)
 
         if installed_records:
             summary = ", ".join(f"{r['name']}-{r['version']}" for r in installed_records)
@@ -230,28 +258,53 @@ def patch(pip_module) -> bool:
         if os.environ.get("GPDS_BYPASS_HOOK") == "1":
             return original_uninstall_run(self, options, args)
 
+        proj_root = _active_project_root()
+        integrated_venv = _is_integrated_venv()
+        if proj_root is None and not integrated_venv and os.environ.get("GPDS_FORCE_HOOK") != "1":
+            return original_uninstall_run(self, options, args)
+
         env_id, _exe, _py_ver, _prefix = get_environment_info()
-        pkgs_to_uninstall = [a for a in args if not a.startswith("-")]
+        pkgs_to_uninstall, _ = parse_install_arguments(args, options)
+        pkgs_to_uninstall = [
+            (parse_requirement(a)[0] or a) for a in pkgs_to_uninstall if a
+        ]
+        pkgs_to_uninstall = [p for p in pkgs_to_uninstall if p]
         if not pkgs_to_uninstall:
             return original_uninstall_run(self, options, args)
 
         env_packages = db.get_env_packages(env_id)
         env_pkg_map = {canonicalize_name(p[0]): (p[0], p[1], p[2], p[3]) for p in env_packages}
+        proj_pkg_map = {}
+        if proj_root is not None:
+            proj_pkg_map = {canonicalize_name(p[0]): (p[0], p[1], p[2], p[3]) for p in db.get_project_packages(str(proj_root))}
 
         uninstalled = []
         fallback_pkgs = []
         for raw_name in pkgs_to_uninstall:
             norm_name = canonicalize_name(raw_name)
-            if norm_name in env_pkg_map:
+            did_unbind = False
+            if proj_root is not None and norm_name in proj_pkg_map:
+                orig_name, version, p_build, _store_p = proj_pkg_map[norm_name]
+                db.unbind_project_package(str(proj_root), norm_name)
+                project.remove_toml_dependency(proj_root, norm_name)
+                uninstalled.append(f"{orig_name}-{version}")
+                did_unbind = True
+                print(f"GPDS: Unbound {orig_name} {version} from project '{proj_root.name}'.")
+                rc = db.reference_count(norm_name, version, p_build)
+                if rc > 0:
+                    print(f"GPDS: Package files preserved in Global Store (referenced by {rc} active reference(s)).")
+            if norm_name in env_pkg_map and (integrated_venv or proj_root is None):
                 orig_name, version, p_build, _store_p = env_pkg_map[norm_name]
                 db.remove_env_package(env_id, norm_name)
                 db.remove_reference(env_id, norm_name, version, p_build)
-                uninstalled.append(f"{orig_name}-{version}")
-                print(f"GPDS: Unbound {orig_name} {version} from current environment.")
-                rc = db.reference_count(norm_name, version, p_build)
-                if rc > 0:
-                    print(f"GPDS: Package files preserved in Global Store (referenced by {rc} other environment(s)).")
-            else:
+                if not did_unbind:
+                    uninstalled.append(f"{orig_name}-{version}")
+                    print(f"GPDS: Unbound {orig_name} {version} from current environment.")
+                    rc = db.reference_count(norm_name, version, p_build)
+                    if rc > 0:
+                        print(f"GPDS: Package files preserved in Global Store (referenced by {rc} other environment(s)).")
+                did_unbind = True
+            if not did_unbind:
                 fallback_pkgs.append(raw_name)
 
         if fallback_pkgs and not uninstalled:

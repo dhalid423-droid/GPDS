@@ -8,28 +8,28 @@ GPDS replaces per-project site-packages copies with a shared immutable store and
 +-----------------------------------------------------------+
 |                    Python Process Startup                 |
 |   1. Loads sitecustomize.py via PYTHONPATH or gpds.pth    |
-|   2. Scans requirements.txt / pyproject.toml in project   |
-|   3. Resolves dependency graph via PEP 440 solver         |
-|   4. Prepends matching store paths to sys.path            |
+|   2. Detects gpds.toml / gpds.lock / requirements.txt     |
+|   3. Resolves dependency graph & acquires process leases  |
+|   4. Isolates sys.pycache_prefix & binds sys.path         |
 +-----------------------------------------------------------+
                                |
                                v
 +-----------------------------------------------------------+
 |                    Global Package Store                   |
 |   %LOCALAPPDATA%\GPDS\store\<package>\<version>\<build>\  |
-|   - Immutable package files                               |
-|   - Native ABI partitioning (cp314, cp312, etc.)          |
-|   - Deterministic SHA-256 directory verification          |
+|   %LOCALAPPDATA%\GPDS\store\blobs\<sha256[:2]>\<sha256>   |
+|   - Content-addressed read-only blob deduplication        |
+|   - Native ABI / platform / CUDA build partitioning       |
+|   - Deterministic SHA-256 & RECORD verification           |
 +-----------------------------------------------------------+
                                |
                                v
 +-----------------------------------------------------------+
 |                   SQLite Metadata DB                      |
 |   %LOCALAPPDATA%\GPDS\metadata\gpds.db                    |
-|   - packages (id, name, version, build, hash, path)       |
-|   - environments (id, python, version, prefix)            |
-|   - package_references (env_id, package, version, build)  |
-|   - WAL mode + busy timeout for concurrency               |
+|   - packages, environments, projects, project_references  |
+|   - process_leases (PID liveness & crash recovery)        |
+|   - WAL mode + busy timeout + user_version migrations     |
 +-----------------------------------------------------------+
 ```
 
@@ -37,9 +37,11 @@ GPDS replaces per-project site-packages copies with a shared immutable store and
 
 ## Core Components
 
-1. **`gpds.pep440`**: Self-contained PEP 440 semantic version and specifier parsing with packaging delegation and zero-dependency fallback. Handles BOM stripping and PEP 503 name canonicalization.
-2. **`gpds.store`**: Manages atomic package staging, installation, directory SHA-256 hashing, verification, and unreferenced garbage collection.
-3. **`gpds.bootstrap`**: Startup hook that scans project files, evaluates environment markers, and resolves the complete dependency closure onto `sys.path`.
-4. **`gpds.pip_hook`**: Non-destructive lazy interceptor via `sys.meta_path` that hooks pip's `InstallCommand` and `UninstallCommand` without startup latency.
-5. **`gpds.hardware`**: Queries NVIDIA GPU capabilities via SMI/WMI, detects CUDA toolkit installations, and validates compute build compatibility.
-6. **`gpds.db`**: Thread-safe, WAL-enabled SQLite database tracking package hashes, environments, and reference counts.
+1. **`gpds.pep440`**: Self-contained PEP 440 semantic version (including local version segments) and specifier parsing, PEP 508 requirement/marker evaluation (with `packaging` delegation when present), and PEP 425 wheel tag compatibility matching.
+2. **`gpds.store`**: Manages atomic package staging, `RECORD` SHA-256 verification, content-addressed blob hardlink deduplication, ABI/platform/CUDA-aware build partitioning, wheel caching, Windows hardlink/junction materialization, directory SHA-256 hashing, and lease-safe garbage collection.
+3. **`gpds.project`**: Detects active project roots (`gpds.toml`, `gpds.lock`, `requirements.txt`, `pyproject.toml`), manages deterministic lockfiles, and provisions per-runtime isolated `__pycache__` directories.
+4. **`gpds.resolver`**: Full PEP 440/508 dependency graph resolver with backtracking, extras propagation, constraint files, hardware/CUDA build ranking, cycle detection, missing-dependency reporting, and `sys.modules` runtime isolation validation.
+5. **`gpds.bootstrap`**: Startup hook that scans project manifests, sets `sys.pycache_prefix`, acquires live process leases, loads DB-indexed metadata without disk `.dist-info` scanning, and binds the resolved closure onto `sys.path`.
+6. **`gpds.pip_hook`**: Project-aware lazy interceptor via `sys.meta_path` that routes `pip` inside GPDS-managed projects/integrated venvs while leaving native `pip` unchanged outside managed projects.
+7. **`gpds.hardware`**: Queries NVIDIA GPU capabilities via SMI, detects CUDA toolkit installations, infers wheel CUDA variants from metadata, and selects compatible official PyTorch builds.
+8. **`gpds.db`**: Thread-safe, WAL-enabled SQLite database with `PRAGMA user_version` schema migrations, project/environment reference tracking, live PID process leases, and storage deduplication analytics.

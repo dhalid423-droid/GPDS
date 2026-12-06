@@ -4,6 +4,7 @@ Intercepts Python startup, reads active environment and project requirements,
 resolves complete dependency graphs with conflict detection via PEP 440 solver,
 and injects selected package paths into sys.path.
 """
+import atexit
 import os
 import re
 import sqlite3
@@ -12,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import paths
+from . import paths, project, resolver
 from .pep440 import (
     SimpleSpecifierSet,
     canonicalize_name,
@@ -71,30 +72,23 @@ def _parse_pyproject_dependencies(text: str) -> List[str]:
     return out
 
 
-def scan_project_requirements() -> List[str]:
-    """
-    Scans cwd for requirements.txt / pyproject.toml.
-    If neither exists in cwd, walks up to 4 parent directories and stops at the
-    nearest ancestor directory that defines project requirements.
-    """
+def scan_project_context() -> Tuple[Optional[Path], List[str], List[str], Optional[str]]:
+    """Returns (project_root, requirement_specs, constraint_specs, build_preference)."""
     reqs: List[str] = []
-    try:
-        cwd = Path.cwd()
-    except Exception:
-        return reqs
+    cons: List[str] = []
+    build_pref: Optional[str] = None
 
-    target_dir = None
-    cur = cwd
-    for _ in range(5):
-        if (cur / "requirements.txt").is_file() or (cur / "pyproject.toml").is_file():
-            target_dir = cur
-            break
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-
+    env_proj = os.environ.get("GPDS_PROJECT_ROOT")
+    start = Path(env_proj) if env_proj else None
+    target_dir = project.find_project_root(start_dir=start, max_up=4)
     if target_dir is None:
-        return reqs
+        return None, reqs, cons, build_pref
+
+    toml_data = project.load_gpds_toml(target_dir)
+    if toml_data:
+        t_reqs, t_cons, build_pref = project.toml_dependencies_to_specs(toml_data)
+        reqs.extend(t_reqs)
+        cons.extend(t_cons)
 
     for name in ("requirements.txt", "pyproject.toml"):
         fp = target_dir / name
@@ -108,19 +102,80 @@ def scan_project_requirements() -> List[str]:
             reqs.extend(parse_requirements_text(text))
         else:
             reqs.extend(_parse_pyproject_dependencies(text))
+
+    cf = target_dir / "constraints.txt"
+    if cf.is_file():
+        try:
+            cons.extend(parse_requirements_text(_clean_text(cf.read_text(encoding="utf-8", errors="ignore"))))
+        except Exception:
+            pass
+
+    # Include SQLite project-bound packages if no explicit manifest specs conflicted
+    try:
+        from . import db as _db
+        proj_bound = _db.get_project_packages(str(target_dir))
+        existing_names = {parse_requirement(r)[0] for r in reqs if parse_requirement(r)[0]}
+        for pkg, ver, _bld, _sp in proj_bound:
+            cname = canonicalize_name(pkg)
+            if cname not in existing_names:
+                reqs.append(f"{cname}=={ver}")
+    except Exception:
+        pass
+
+    # Apply gpds.lock pinned constraints if python ABI matches and no explicit overrides conflict
+    lock_data = project.load_lockfile(target_dir)
+    if lock_data and lock_data.get("python_abi") == f"cp{sys.version_info.major}{sys.version_info.minor}":
+        locked_pkgs = lock_data.get("packages", {})
+        if not reqs:
+            for lname, linfo in locked_pkgs.items():
+                if isinstance(linfo, dict) and linfo.get("version"):
+                    reqs.append(f"{canonicalize_name(lname)}=={linfo['version']}")
+        else:
+            for lname, linfo in locked_pkgs.items():
+                if isinstance(linfo, dict) and linfo.get("version"):
+                    cons.append(f"{canonicalize_name(lname)}=={linfo['version']}")
+
+    return target_dir, reqs, cons, build_pref
+
+
+def scan_project_requirements() -> List[str]:
+    """
+    Scans cwd (or up to 4 parent directories) for gpds.toml / gpds.lock /
+    requirements.txt / pyproject.toml and returns requirement specs.
+    """
+    _root, reqs, _cons, _bp = scan_project_context()
     return reqs
 
 
-def load_store_packages() -> List[Tuple[str, str, str, str, Optional[str]]]:
-    """Loads all package records (name, version, build, store_path, python_requires) from SQLite."""
+def scan_project_constraints() -> List[str]:
+    """Reads constraints.txt and gpds.toml [constraints] from the nearest project root."""
+    _root, _reqs, cons, _bp = scan_project_context()
+    return cons
+
+
+def load_store_packages() -> List[Tuple]:
+    """Loads indexed package records from SQLite for zero-disk-I/O resolution."""
     db_file = paths.db_path()
     if not db_file.exists():
         return []
     conn = None
     try:
         conn = sqlite3.connect(str(db_file), timeout=5.0)
-        rows = conn.execute("SELECT name, version, build, store_path, python_requires FROM packages").fetchall()
-        return [(canonicalize_name(r[0]), str(r[1]), r[2], r[3], r[4]) for r in rows]
+        try:
+            rows = conn.execute(
+                """SELECT name, version, build, store_path, python_requires,
+                          wheel_tags, requires_dist, provides_extra, cuda_tag,
+                          abi_tag, platform_tag
+                   FROM packages
+                   WHERE install_status IS NULL OR install_status='ready'"""
+            ).fetchall()
+            return [
+                (canonicalize_name(r[0]), str(r[1]), r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10])
+                for r in rows
+            ]
+        except sqlite3.OperationalError:
+            rows = conn.execute("SELECT name, version, build, store_path, python_requires FROM packages").fetchall()
+            return [(canonicalize_name(r[0]), str(r[1]), r[2], r[3], r[4]) for r in rows]
     except Exception:
         return []
     finally:
@@ -229,194 +284,26 @@ def _wheel_tags_compatible(store_path: str) -> bool:
 
 def is_build_compatible(build: str, store_path: Optional[str] = None, python_requires: Optional[str] = None) -> bool:
     """Verifies whether a stored package build and Requires-Python match current interpreter."""
-    if python_requires:
-        py_ver = ".".join(str(x) for x in sys.version_info[:3])
-        if not SimpleSpecifierSet(python_requires).contains(py_ver):
-            return False
-
-    current_abi = f"cp{sys.version_info.major}{sys.version_info.minor}"
-    if build.startswith("cp") and build != current_abi:
-        return False
-
-    if store_path and not _wheel_tags_compatible(store_path):
-        return False
-
-    return True
-
-
-def _normalize_store_tuples(store_packages: List[Tuple]) -> List[Tuple[str, str, str, str, Optional[str]]]:
-    out = []
-    for row in store_packages:
-        if len(row) == 4:
-            out.append((canonicalize_name(row[0]), str(row[1]), row[2], row[3], None))
-        else:
-            out.append((canonicalize_name(row[0]), str(row[1]), row[2], row[3], row[4]))
-    return out
+    return resolver.is_build_compatible(build, store_path=store_path, python_requires=python_requires)
 
 
 def resolve_dependency_graph(
     initial_specs: List[str],
     store_packages: List[Tuple],
     fallback_specs: Optional[List[str]] = None,
+    constraint_specs: Optional[List[str]] = None,
 ) -> Tuple[List[str], List[str], Dict[str, Tuple[Any, str, str]]]:
     """
     Resolves complete transitive dependency graph with constraint accumulation and backtracking.
-    Never silently substitutes an incompatible version when a specifier fails.
-    Returns (resolved_store_paths, conflict_messages, selected_map).
+    Delegates to gpds.resolver.resolve() and returns (resolved_store_paths, conflict_messages, selected_map).
     """
-    current_abi = f"cp{sys.version_info.major}{sys.version_info.minor}"
-    by_name: Dict[str, List[Tuple[Any, int, str, str]]] = {}
-    for name, version_str, build, store_path, py_req in _normalize_store_tuples(store_packages):
-        if not Path(store_path).exists():
-            continue
-        if not is_build_compatible(build, store_path=store_path, python_requires=py_req):
-            continue
-        v = parse_version(version_str)
-        # Prefer exact ABI builds over 'default' at identical version
-        build_rank = 2 if build == current_abi else (1 if build != "default" else 0)
-        by_name.setdefault(name, []).append((v, build_rank, build, store_path))
-
-    for name in by_name:
-        by_name[name].sort(key=lambda item: (item[0], item[1]), reverse=True)
-
-    # Parse direct specs, keeping project constraints higher priority than env bindings for same package
-    direct_constraints: Dict[str, List[Tuple[SimpleSpecifierSet, str]]] = {}
-    direct_extras: Dict[str, Set[str]] = {}
-    direct_order: List[str] = []
-
-    for raw in initial_specs:
-        parsed = parse_requirement(raw)
-        if not parsed or not parsed[0]:
-            continue
-        name, extras, spec_set, marker = parsed
-        if marker and not evaluate_marker(marker):
-            continue
-        if name not in by_name:
-            continue
-        if name not in direct_order:
-            direct_order.append(name)
-        direct_constraints.setdefault(name, []).append((spec_set, "project"))
-        direct_extras.setdefault(name, set()).update(extras)
-
-    for raw in (fallback_specs or []):
-        parsed = parse_requirement(raw)
-        if not parsed or not parsed[0]:
-            continue
-        name, extras, spec_set, marker = parsed
-        if name in direct_constraints:
-            continue
-        if marker and not evaluate_marker(marker):
-            continue
-        if name not in by_name:
-            continue
-        if name not in direct_order:
-            direct_order.append(name)
-        direct_constraints.setdefault(name, []).append((spec_set, "env"))
-        direct_extras.setdefault(name, set()).update(extras)
-
-    best_conflicts: List[str] = []
-    steps = 0
-    MAX_STEPS = 4000
-
-    def _satisfies_all(ver: Any, c_list: List[Tuple[SimpleSpecifierSet, str]]) -> bool:
-        return all(sp.contains(ver) for sp, _ in c_list)
-
-    def _solve(
-        queue: List[str],
-        chosen: Dict[str, Tuple[Any, str, str]],
-        constraints: Dict[str, List[Tuple[SimpleSpecifierSet, str]]],
-        extras_map: Dict[str, Set[str]],
-    ) -> Optional[Dict[str, Tuple[Any, str, str]]]:
-        nonlocal steps
-        steps += 1
-        if steps > MAX_STEPS:
-            return None
-
-        while queue:
-            pkg = queue[0]
-            if pkg in chosen:
-                chosen_ver = chosen[pkg][0]
-                pkg_cons = constraints.get(pkg, [])
-                if not _satisfies_all(chosen_ver, pkg_cons):
-                    details = "; ".join(f"{str(sp) or '*'} ({src})" for sp, src in pkg_cons)
-                    best_conflicts.append(f"Conflict for '{pkg}': selected {chosen_ver} violates [{details}]")
-                    return None
-                queue = queue[1:]
-                continue
-            break
-
-        if not queue:
-            # Verify final global consistency of all chosen packages against all accumulated constraints
-            for pkg, info in chosen.items():
-                if not _satisfies_all(info[0], constraints.get(pkg, [])):
-                    details = "; ".join(f"{str(sp) or '*'} ({src})" for sp, src in constraints.get(pkg, []))
-                    best_conflicts.append(f"Conflict for '{pkg}': version {info[0]} fails [{details}]")
-                    return None
-            return chosen
-
-        pkg = queue[0]
-        rest_queue = queue[1:]
-        c_list = constraints.get(pkg, [])
-        matching = [c for c in by_name.get(pkg, []) if _satisfies_all(c[0], c_list)]
-
-        if not matching:
-            details = "; ".join(f"{str(sp) or '*'} ({src})" for sp, src in c_list)
-            best_conflicts.append(f"No stored version of '{pkg}' satisfies [{details}]")
-            return None
-
-        for ver, _rank, bld, spath in matching:
-            new_chosen = dict(chosen)
-            new_chosen[pkg] = (ver, bld, spath)
-
-            new_constraints = {k: list(v) for k, v in constraints.items()}
-            new_extras = {k: set(v) for k, v in extras_map.items()}
-            new_queue = list(rest_queue)
-
-            parent_extras = new_extras.get(pkg, set())
-            conflict_found = False
-
-            for dep_spec in read_package_requires(spath):
-                d_parsed = parse_requirement(dep_spec)
-                if not d_parsed or not d_parsed[0]:
-                    continue
-                d_name, d_extras, d_spec_set, d_marker = d_parsed
-                if d_marker and not evaluate_marker(d_marker, extras=parent_extras):
-                    continue
-                if d_name not in by_name:
-                    continue
-
-                new_constraints.setdefault(d_name, []).append((d_spec_set, f"{pkg}=={ver}"))
-                new_extras.setdefault(d_name, set()).update(d_extras)
-
-                if d_name in new_chosen:
-                    if not d_spec_set.contains(new_chosen[d_name][0]):
-                        best_conflicts.append(
-                            f"Conflict on '{d_name}': {pkg}=={ver} requires '{d_spec_set}' but selected '{new_chosen[d_name][0]}'"
-                        )
-                        conflict_found = True
-                        break
-                elif d_name not in new_queue:
-                    new_queue.append(d_name)
-
-            if conflict_found:
-                continue
-
-            sol = _solve(new_queue, new_chosen, new_constraints, new_extras)
-            if sol is not None:
-                return sol
-
-        return None
-
-    solution = _solve(direct_order, {}, direct_constraints, direct_extras)
-    if solution is None:
-        return [], best_conflicts[:5], {}
-
-    resolved_paths: List[str] = []
-    for info in solution.values():
-        sp = info[2]
-        if sp not in resolved_paths and Path(sp).exists():
-            resolved_paths.append(sp)
-    return resolved_paths, [], solution
+    res = resolver.resolve(
+        initial_specs=initial_specs,
+        store_packages=store_packages,
+        fallback_specs=fallback_specs,
+        constraint_specs=constraint_specs,
+    )
+    return res.resolved_paths, res.conflicts, res.selected
 
 
 def resolve_dependency_closure(initial_specs: List[str], store_packages: List[Tuple]) -> List[str]:
@@ -427,13 +314,14 @@ def resolve_dependency_closure(initial_specs: List[str], store_packages: List[Tu
 
 def activate():
     """
-    Core activation function: runs at Python startup, scans requirements,
-    and prepends compatible store package paths to sys.path.
+    Core activation function: runs at Python startup, scans project requirements,
+    isolates __pycache__ per runtime, acquires active process leases, and prepends
+    compatible store package paths to sys.path.
     """
     if os.environ.get("GPDS_BYPASS_HOOK") == "1" or os.environ.get("GPDS_DISABLE") == "1":
         return
 
-    project_specs = scan_project_requirements()
+    proj_root, project_specs, constraint_specs, build_pref = scan_project_context()
     env_specs = load_env_bound_packages(sys.executable)
     if not project_specs and not env_specs:
         return
@@ -442,16 +330,57 @@ def activate():
     if not store_pkgs:
         return
 
-    resolved_paths, conflicts, _ = resolve_dependency_graph(project_specs, store_pkgs, fallback_specs=env_specs)
-    if conflicts and os.environ.get("GPDS_DEBUG"):
-        for c in conflicts:
+    res = resolver.resolve(
+        initial_specs=project_specs,
+        store_packages=store_pkgs,
+        fallback_specs=env_specs,
+        constraint_specs=constraint_specs,
+        build_preference=build_pref,
+    )
+    if not res.resolved_paths and constraint_specs:
+        # Retry without stale lockfile constraints if project manifest changed
+        res = resolver.resolve(
+            initial_specs=project_specs,
+            store_packages=store_pkgs,
+            fallback_specs=env_specs,
+            build_preference=build_pref,
+        )
+
+    if os.environ.get("GPDS_DEBUG"):
+        for c in res.conflicts:
             sys.stderr.write(f"GPDS dependency conflict: {c}\n")
-    if not resolved_paths:
+        for m in res.missing:
+            sys.stderr.write(f"GPDS missing dependency: {m}\n")
+        for w in res.runtime_warnings:
+            sys.stderr.write(f"GPDS runtime isolation warning: {w}\n")
+    if not res.resolved_paths:
         return
+
+    # Separate __pycache__ per project/runtime so shared store stays immutable
+    if hasattr(sys, "pycache_prefix") and sys.pycache_prefix is None and not os.environ.get("PYTHONPYCACHEPREFIX"):
+        try:
+            sys.pycache_prefix = str(project.runtime_pycache_dir(proj_root, fallback_key=sys.executable))
+        except Exception:
+            pass
+
+    # Acquire active process leases so concurrent uninstall / GC cannot delete in-use packages
+    if os.environ.get("GPDS_NO_LEASE") != "1" and res.selected:
+        try:
+            from . import db as _db
+            pid_str = _db.resolve_project_id(str(proj_root)) if proj_root else _db.resolve_env_id(sys.executable)
+            lease_items = [
+                {"name": name, "version": str(info[0]), "build": info[1]}
+                for name, info in res.selected.items()
+            ]
+            lease_ids = _db.acquire_leases(os.getpid(), pid_str, lease_items)
+            if lease_ids:
+                atexit.register(_db.release_leases, None, lease_ids)
+        except Exception:
+            pass
 
     # Keep sys.path[0] (script directory or cwd) ahead of store packages
     insert_idx = 1 if len(sys.path) > 0 else 0
-    for p in reversed(resolved_paths):
+    for p in reversed(res.resolved_paths):
         if p in sys.path:
             sys.path.remove(p)
         sys.path.insert(insert_idx, p)

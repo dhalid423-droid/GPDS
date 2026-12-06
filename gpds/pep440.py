@@ -3,9 +3,19 @@ Self-contained PEP 440 version, specifier, requirement, and environment marker e
 Zero external dependencies required so Python startup stays clean and fast.
 """
 import os
+import platform
 import re
 import sys
 from typing import Iterable, List, Optional, Tuple
+
+try:
+    from packaging.markers import Marker as _PkgMarker
+    from packaging.requirements import Requirement as _PkgRequirement
+    _HAS_PACKAGING = True
+except Exception:
+    _PkgMarker = None
+    _PkgRequirement = None
+    _HAS_PACKAGING = False
 
 
 def canonicalize_name(name: str) -> str:
@@ -67,7 +77,28 @@ class FallbackVersion:
             self.post = None
 
         self.dev = (int(gd["dev_num"]) if gd["dev_num"] else 0) if gd.get("dev") else None
-        self.local = gd.get("local")
+        raw_local = gd.get("local")
+        if raw_local:
+            segs = re.split(r"[-._]", raw_local)
+            self.local = tuple(
+                (1, int(s)) if s.isdigit() else (0, s.lower())
+                for s in segs if s
+            )
+        else:
+            self.local = None
+
+    def without_local(self) -> "FallbackVersion":
+        if self.local is None:
+            return self
+        v = FallbackVersion.__new__(FallbackVersion)
+        v.raw = self.raw.split("+", 1)[0]
+        v.epoch = self.epoch
+        v.release = self.release
+        v.pre = self.pre
+        v.post = self.post
+        v.dev = self.dev
+        v.local = None
+        return v
 
     def _pad_release(self, length: int) -> tuple:
         if len(self.release) >= length:
@@ -89,7 +120,7 @@ class FallbackVersion:
             suffix = (2, self.post, dev_flag, self.dev or 0, 0)
         else:
             suffix = (1, 0, 0, 0, 0)
-        return (self.epoch, rel, suffix)
+        return (self.epoch, rel, suffix, self.local or ())
 
     def __lt__(self, other):
         if not isinstance(other, FallbackVersion):
@@ -116,7 +147,7 @@ class FallbackVersion:
         trimmed = list(self.release)
         while len(trimmed) > 1 and trimmed[-1] == 0:
             trimmed.pop()
-        return hash((self.epoch, tuple(trimmed), self.pre, self.post, self.dev))
+        return hash((self.epoch, tuple(trimmed), self.pre, self.post, self.dev, self.local))
 
     def __str__(self):
         return self.raw
@@ -160,8 +191,13 @@ class SimpleSpecifier:
         if self.op == "===":
             return str(v) == str(t)
         if self.op == "==":
+            # PEP 440: ==1.0 matches 1.0+local when target has no local segment
+            if t.local is None and v.local is not None:
+                return v.without_local() == t
             return v == t
         if self.op == "!=":
+            if t.local is None and v.local is not None:
+                return v.without_local() != t
             return v != t
         if self.op == "<=":
             return v <= t
@@ -213,16 +249,23 @@ class SimpleSpecifierSet:
 
 def _marker_context(extras: Optional[Iterable[str]] = None) -> dict:
     if hasattr(os, "uname"):
-        machine = os.uname()[4]
-        sysname = os.uname()[0]
+        u = os.uname()
+        machine = u.machine
+        sysname = u.sysname
+        release = u.release
+        version = u.version
     else:
-        machine = os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64")
+        machine = platform.machine() or os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64")
         sysname = "Windows" if os.name == "nt" else sys.platform
+        release = platform.release()
+        version = platform.version()
     return {
         "os_name": os.name,
         "sys_platform": sys.platform,
         "platform_system": sysname,
         "platform_machine": machine,
+        "platform_release": release,
+        "platform_version": version,
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}",
         "python_full_version": ".".join(str(x) for x in sys.version_info[:3]),
         "implementation_name": sys.implementation.name,
@@ -265,6 +308,19 @@ def evaluate_marker(marker_str: str, extras: Optional[Iterable[str]] = None) -> 
     """Safely evaluate PEP 508 environment markers including compound expressions and extras."""
     if not marker_str or not marker_str.strip():
         return True
+
+    if _HAS_PACKAGING and _PkgMarker is not None:
+        try:
+            m = _PkgMarker(marker_str)
+            extra_list = [canonicalize_name(e) for e in (extras or ()) if e]
+            if not extra_list:
+                return bool(m.evaluate())
+            # Evaluate for each requested extra (or base environment)
+            if m.evaluate({"extra": ""}):
+                return True
+            return any(m.evaluate({"extra": ex}) for ex in extra_list)
+        except Exception:
+            pass
 
     tokens = _tokenize_marker(marker_str)
     if not tokens:
@@ -357,7 +413,67 @@ def evaluate_marker(marker_str: str, extras: Optional[Iterable[str]] = None) -> 
     try:
         return parse_or()
     except Exception:
+        return False
+
+
+def current_platform_tags() -> Tuple[str, ...]:
+    """Returns acceptable wheel platform tags for the running interpreter."""
+    if sys.platform == "win32":
+        mach = (platform.machine() or os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64")).lower()
+        if "arm" in mach or "aarch64" in mach:
+            return ("any", "win_arm64")
+        if sys.maxsize > 2**32:
+            return ("any", "win_amd64")
+        return ("any", "win32")
+    if sys.platform == "darwin":
+        return ("any", "macosx")
+    return ("any", "linux", "manylinux", "musllinux")
+
+
+def is_wheel_tag_compatible(tag: str) -> bool:
+    """Checks a PEP 425 wheel tag (py-abi-plat) against the current interpreter and OS."""
+    parts = tag.strip().lower().split("-")
+    if len(parts) < 3:
         return True
+    py_tag, abi_tag, plat_tag = parts[0], parts[1], parts[2]
+    cur_major, cur_minor = sys.version_info.major, sys.version_info.minor
+    cur_abi = f"cp{cur_major}{cur_minor}"
+
+    # 1. Platform check
+    acceptable_plats = current_platform_tags()
+    if plat_tag != "any":
+        if sys.platform == "win32":
+            if plat_tag not in acceptable_plats:
+                return False
+        else:
+            if not any(plat_tag == p or plat_tag.startswith(p) for p in acceptable_plats):
+                return False
+
+    # 2. ABI & Python tag check
+    if abi_tag == "none":
+        if py_tag.startswith("cp") and len(py_tag) >= 4:
+            try:
+                req_maj, req_min = int(py_tag[2]), int(py_tag[3:])
+                if (cur_major, cur_minor) != (req_maj, req_min):
+                    return False
+            except ValueError:
+                pass
+        elif f"py{cur_major}" not in py_tag and "py2.py3" not in py_tag and not py_tag.startswith("py3"):
+            return False
+        return True
+
+    if abi_tag == cur_abi:
+        return True
+
+    if abi_tag == "abi3" and py_tag.startswith("cp") and len(py_tag) >= 4:
+        try:
+            min_major = int(py_tag[2])
+            min_minor = int(py_tag[3:])
+            return (cur_major, cur_minor) >= (min_major, min_minor)
+        except ValueError:
+            return False
+
+    return False
 
 
 def parse_requirement(req_str: str):

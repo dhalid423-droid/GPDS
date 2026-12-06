@@ -25,21 +25,49 @@ def home() -> Path:
 def store_root() -> Path:
     return home() / "store"
 
+
+def blobs_root() -> Path:
+    return store_root() / "blobs"
+
+
 def cache_root() -> Path:
     return home() / "cache"
+
 
 def db_path() -> Path:
     return home() / "metadata" / "gpds.db"
 
+
 def envs_root() -> Path:
     return home() / "envs"
+
+
+def runtimes_root() -> Path:
+    return home() / "runtimes"
+
+
+def shims_root() -> Path:
+    return home() / "shims"
+
 
 def manifests_root() -> Path:
     return home() / "manifests"
 
+
 def bootstrap_path() -> Path:
     return home() / "bootstrap.py"
 
+
 def ensure_dirs():
-    for p in [home(), store_root(), cache_root(), db_path().parent, envs_root(), manifests_root()]:
+    for p in [
+        home(),
+        store_root(),
+        blobs_root(),
+        cache_root(),
+        db_path().parent,
+        envs_root(),
+        runtimes_root(),
+        shims_root(),
+        manifests_root(),
+    ]:
         Path(p).mkdir(parents=True, exist_ok=True)

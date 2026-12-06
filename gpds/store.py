@@ -3,11 +3,14 @@ Global Package Store Engine.
 Handles atomic installation, cross-process locking, content hashing, verification,
 garbage collection, and Python ABI/platform-aware package storage.
 """
+import base64
 import contextlib
 import csv
 import os
+import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -19,7 +22,13 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from . import paths, db
 from .pep440 import canonicalize_name, parse_requirement
-from .hardware import get_pytorch_index_url, validate_cuda_build_compatibility
+from .hardware import (
+    detect_wheel_cuda_variant,
+    get_hardware_profile,
+    get_pytorch_index_url,
+    select_recommended_cuda_build,
+    validate_cuda_build_compatibility,
+)
 
 
 def run_cmd(cmd: List[str], cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
@@ -211,9 +220,19 @@ def detect_interpreters() -> List[Dict[str, Any]]:
 
 def _read_metadata(dist_dir: Path) -> Tuple[str, str, Optional[str]]:
     """Reads package Name, Version, and Requires-Python from .dist-info/METADATA."""
+    info = _read_full_metadata(dist_dir)
+    return info["name"], info["version"], info["python_requires"]
+
+
+def _read_full_metadata(dist_dir: Path) -> Dict[str, Any]:
+    """Reads full distribution metadata including Requires-Dist, Provides-Extra, and WHEEL tags."""
     name = None
     version = None
     py_req = None
+    requires_dist: List[str] = []
+    provides_extra: List[str] = []
+    wheel_tags: List[str] = []
+
     meta = dist_dir / "METADATA"
     if meta.exists():
         for line in meta.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -225,13 +244,245 @@ def _read_metadata(dist_dir: Path) -> Tuple[str, str, Optional[str]]:
                 version = line.split(":", 1)[1].strip()
             elif line.startswith("Requires-Python:"):
                 py_req = line.split(":", 1)[1].strip()
+            elif line.startswith("Requires-Dist:"):
+                req = line.split(":", 1)[1].strip()
+                if req:
+                    requires_dist.append(req)
+            elif line.startswith("Provides-Extra:"):
+                ex = line.split(":", 1)[1].strip()
+                if ex:
+                    provides_extra.append(canonicalize_name(ex))
+
+    wheel_file = dist_dir / "WHEEL"
+    if wheel_file.exists():
+        for line in wheel_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("Tag:"):
+                tag = line.split(":", 1)[1].strip().lower()
+                if tag:
+                    wheel_tags.append(tag)
+
     if not name or not version:
         stem = dist_dir.name[:-len(".dist-info")] if dist_dir.name.endswith(".dist-info") else dist_dir.name
         if "-" in stem:
             parts = stem.rsplit("-", 1)
             name = name or parts[0]
             version = version or parts[1]
-    return name or "unknown", version or "unknown", py_req
+
+    return {
+        "name": name or "unknown",
+        "version": version or "unknown",
+        "python_requires": py_req,
+        "requires_dist": requires_dist,
+        "provides_extra": provides_extra,
+        "wheel_tags": wheel_tags,
+    }
+
+
+def _current_platform_tag() -> str:
+    if sys.platform == "win32":
+        mach = (platform.machine() or os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64")).lower()
+        if "arm" in mach or "aarch64" in mach:
+            return "win_arm64"
+        return "win_amd64" if sys.maxsize > 2**32 else "win32"
+    if sys.platform == "darwin":
+        return f"macosx_{platform.machine().lower() or 'x86_64'}"
+    return f"linux_{platform.machine().lower() or 'x86_64'}"
+
+
+def _compute_effective_build(
+    requested_build: str,
+    abi_tag: str,
+    wheel_tags: List[str],
+    has_native: bool,
+    cuda_variant: Optional[str],
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Computes complete compatibility-aware build tag, abi_tag, and platform_tag.
+
+    Ensures different Python ABIs, platforms, and CUDA variants never collide.
+    """
+    plat_tag = None
+    wheel_abi = None
+
+    for tag in wheel_tags:
+        parts = tag.split("-")
+        if len(parts) >= 3:
+            py_t, abi_t, plat_t = parts[0], parts[1], parts[2]
+            if plat_t != "any":
+                plat_tag = plat_t
+            if abi_t == "abi3" and py_t.startswith("cp"):
+                wheel_abi = f"{py_t}-abi3"
+            elif abi_t != "none":
+                wheel_abi = abi_t
+            break
+
+    if has_native and not wheel_abi:
+        wheel_abi = abi_tag
+    if has_native and not plat_tag:
+        plat_tag = _current_platform_tag()
+
+    # Build base compatibility segment
+    if wheel_abi and plat_tag:
+        compat_base = f"{wheel_abi}-{plat_tag}"
+    elif wheel_abi:
+        compat_base = wheel_abi
+    elif plat_tag:
+        compat_base = f"py3-{plat_tag}"
+    else:
+        compat_base = None
+
+    variant = cuda_variant or (requested_build if requested_build != "default" else None)
+    if compat_base and variant:
+        effective = f"{compat_base}-{variant}"
+    elif compat_base:
+        effective = compat_base
+    elif variant:
+        effective = variant
+    else:
+        effective = "default"
+
+    return effective, wheel_abi or ("none" if not has_native else abi_tag), plat_tag or "any"
+
+
+def _rmtree_safe(path: Path) -> None:
+    """Removes a directory tree, clearing Windows read-only attributes if needed."""
+    def _handle_readonly(func, p, _exc_info=None):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_handle_readonly)
+    else:
+        shutil.rmtree(path, onerror=_handle_readonly)
+
+
+def _deduplicate_into_blobs(pkg_dir: Path) -> int:
+    """Deduplicates immutable package files >= 512 bytes via content-addressed read-only blobs.
+
+    Returns bytes saved by linking to pre-existing blobs.
+    """
+    blobs = paths.blobs_root()
+    blobs.mkdir(parents=True, exist_ok=True)
+    saved = 0
+    for rel, fpath, size, _mt in _scan_package_files(pkg_dir):
+        if size < 512 or ".dist-info/" in rel:
+            continue
+        p = Path(fpath)
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
+        blob_dir = blobs / digest[:2]
+        blob_dir.mkdir(parents=True, exist_ok=True)
+        blob_file = blob_dir / digest
+
+        if blob_file.exists():
+            try:
+                tmp_link = p.with_name(f".link_{uuid.uuid4().hex}")
+                os.link(str(blob_file), str(tmp_link))
+                try:
+                    os.chmod(str(p), stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+                os.replace(str(tmp_link), str(p))
+                saved += size
+                continue
+            except OSError:
+                if tmp_link.exists():
+                    tmp_link.unlink(missing_ok=True)
+                continue
+
+        # First time seeing this content: create read-only blob atomically and link
+        tmp_blob = blob_dir / f".tmp_{uuid.uuid4().hex}"
+        try:
+            shutil.copy2(str(p), str(tmp_blob))
+            try:
+                os.chmod(str(tmp_blob), stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+            except OSError:
+                pass
+            try:
+                os.replace(str(tmp_blob), str(blob_file))
+            except OSError:
+                tmp_blob.unlink(missing_ok=True)
+            if blob_file.exists():
+                tmp_link = p.with_name(f".link_{uuid.uuid4().hex}")
+                os.link(str(blob_file), str(tmp_link))
+                os.replace(str(tmp_link), str(p))
+        except OSError:
+            if tmp_blob.exists():
+                tmp_blob.unlink(missing_ok=True)
+            continue
+    return saved
+
+
+def _cleanup_orphan_blobs() -> int:
+    """Removes content-addressed blobs with link count <= 1 (no package references remain)."""
+    blobs = paths.blobs_root()
+    if not blobs.exists():
+        return 0
+    removed = 0
+    for bucket in blobs.iterdir():
+        if not bucket.is_dir():
+            continue
+        for f in list(bucket.iterdir()):
+            if f.is_file() and not f.name.startswith(".tmp_"):
+                try:
+                    if f.stat().st_nlink <= 1:
+                        try:
+                            os.chmod(str(f), stat.S_IWRITE | stat.S_IREAD)
+                        except OSError:
+                            pass
+                        f.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+        try:
+            if not any(bucket.iterdir()):
+                bucket.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_record_hashes(dist_dir: Path, root_dir: Path) -> None:
+    """Verifies SHA-256 hashes recorded in .dist-info/RECORD before committing to store."""
+    record_file = dist_dir / "RECORD"
+    if not record_file.exists():
+        return
+    text = record_file.read_text(encoding="utf-8", errors="ignore")
+    for row in csv.reader(text.splitlines()):
+        if len(row) < 2:
+            continue
+        rel, digest_spec = row[0].strip(), row[1].strip()
+        if not rel or not digest_spec or "=" not in digest_spec:
+            continue
+        alg, expected_b64 = digest_spec.split("=", 1)
+        if alg.lower() != "sha256":
+            continue
+        safe_rel = _safe_relpath(rel)
+        if safe_rel is None:
+            continue
+        target = root_dir / safe_rel
+        if not target.is_file():
+            continue
+        h = hashlib.sha256()
+        with open(target, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        actual_b64 = base64.urlsafe_b64encode(h.digest()).rstrip(b"=").decode("ascii")
+        if actual_b64 != expected_b64.rstrip("="):
+            raise RuntimeError(f"Corrupted package file '{rel}': RECORD sha256 mismatch.")
 
 
 def _dist_has_native_binaries(dist_dir: Path, rel_paths: List[str]) -> bool:
@@ -293,11 +544,13 @@ def install(
     build: str = "default",
     extra_index_url: Optional[str] = None,
     no_deps: bool = False,
+    offline: bool = False,
 ) -> Dict[str, Any]:
     """
     Installs a package specification into the Global Store atomically.
-    Supports PyTorch CUDA/CPU builds, binary extension ABI partitioning,
-    and returns metadata for the primary requested package (with installed_all list).
+    Supports PyTorch CUDA/CPU builds ('auto', 'cpu', 'cu124', etc.),
+    binary extension ABI/platform partitioning, RECORD sha256 verification,
+    wheel caching for offline reuse, and returns metadata for the primary package.
     """
     if not spec or not spec.strip():
         raise ValueError("Empty package specification.")
@@ -309,7 +562,10 @@ def install(
             raise RuntimeError("No Python interpreter found on system.")
         python = ints[0]["path"]
 
-    req_name, _, _, _ = parse_requirement(spec)
+    req_name, _, req_spec_set, _ = parse_requirement(spec)
+    if build == "auto":
+        prof = get_hardware_profile()
+        build = prof.get("recommended_build", "cpu")
     _safe_segment(build, "build")
 
     if build != "default":
@@ -317,10 +573,57 @@ def install(
         if not ok:
             raise ValueError(f"Build '{build}' incompatible: {msg}")
 
+    # Fast store-hit check for offline or exact no-deps installs
+    if req_name and (offline or no_deps):
+        from .pep440 import is_wheel_tag_compatible
+        for row in db.list_packages(req_name):
+            r_name, r_ver, r_build, r_path, r_hash, r_py_req, _ = row
+            if req_spec_set and not req_spec_set.contains(r_ver):
+                continue
+            if build != "default" and build not in r_build:
+                continue
+            p = Path(r_path)
+            if p.exists() and any(p.glob("*.dist-info")):
+                # Verify wheel tag compatibility if WHEEL exists
+                tags_ok = True
+                for di in p.glob("*.dist-info"):
+                    wf = di / "WHEEL"
+                    if wf.exists():
+                        tags = [
+                            ln.split(":", 1)[1].strip().lower()
+                            for ln in wf.read_text(encoding="utf-8", errors="ignore").splitlines()
+                            if ln.startswith("Tag:")
+                        ]
+                        if tags and not any(is_wheel_tag_compatible(t) for t in tags):
+                            tags_ok = False
+                            break
+                if tags_ok:
+                    rec = {
+                        "id": f"{r_name}-{r_ver}-{r_build}",
+                        "name": r_name,
+                        "version": r_ver,
+                        "build": r_build,
+                        "store_path": r_path,
+                        "hash": r_hash,
+                        "python_requires": r_py_req,
+                    }
+                    rec["installed_all"] = [rec]
+                    return rec
+
     idx_url = extra_index_url
     if not idx_url and ("torch" in (req_name or spec.lower()) or build.lower().startswith("cu")):
         idx_url = get_pytorch_index_url(build)
 
+    wheel_sha256 = None
+    spec_path = Path(spec)
+    if spec_path.is_file() and spec_path.suffix.lower() == ".whl":
+        try:
+            wheel_sha256 = _file_sha256(spec_path)
+        except OSError:
+            wheel_sha256 = None
+
+    wheel_cache = paths.cache_root() / "wheels"
+    wheel_cache.mkdir(parents=True, exist_ok=True)
     staging = paths.cache_root() / f"install_{uuid.uuid4().hex}"
     staging.mkdir(parents=True, exist_ok=True)
 
@@ -330,10 +633,14 @@ def install(
 
     try:
         if uv_exe:
-            cmd = [uv_exe, "pip", "install", "--target", str(staging), "--python", python]
+            cmd = [uv_exe, "pip", "install", "--target", str(staging), "--python", python, "--cache-dir", str(wheel_cache)]
+            if offline:
+                cmd.append("--offline")
         else:
-            cmd = [python, "-m", "pip", "install", "--target", str(staging), "--no-user", "--disable-pip-version-check"]
-        if idx_url:
+            cmd = [python, "-m", "pip", "install", "--target", str(staging), "--no-user", "--disable-pip-version-check", "--cache-dir", str(wheel_cache)]
+            if offline:
+                cmd += ["--no-index", "--find-links", str(wheel_cache)]
+        if idx_url and not offline:
             cmd += ["--extra-index-url", idx_url]
         if no_deps:
             cmd += ["--no-deps"]
@@ -352,14 +659,19 @@ def install(
         staging_resolved = staging.resolve()
 
         for dist in dists:
-            raw_name, version, py_req = _read_metadata(dist)
+            meta = _read_full_metadata(dist)
+            raw_name = meta["name"]
+            version = meta["version"]
+            py_req = meta["python_requires"]
             norm_name = _safe_segment(canonicalize_name(raw_name), "package name")
             safe_ver = _safe_segment(version, "package version")
             files_to_move = _read_record_files(dist, staging)
 
-            effective_build = build
-            if build == "default" and _dist_has_native_binaries(dist, files_to_move):
-                effective_build = abi_tag
+            has_native = _dist_has_native_binaries(dist, files_to_move)
+            cuda_var = detect_wheel_cuda_variant(safe_ver, meta["requires_dist"], build)
+            effective_build, resolved_abi, resolved_plat = _compute_effective_build(
+                build, abi_tag, meta["wheel_tags"], has_native, cuda_var
+            )
             _safe_segment(effective_build, "build tag")
 
             store_root = paths.store_root()
@@ -388,6 +700,7 @@ def install(
 
                 try:
                     moved = set()
+                    total_size = 0
                     for rel in files_to_move:
                         safe_rel = _safe_relpath(rel)
                         if safe_rel is None:
@@ -401,24 +714,24 @@ def install(
                             raise ValueError(f"Unsafe path traversal blocked in package archive: {rel}")
                         if src.exists() and src.is_file():
                             dst.parent.mkdir(parents=True, exist_ok=True)
+                            total_size += src.stat().st_size
                             shutil.move(str(src), str(dst))
                         moved.add(rel_key)
 
-                    # Direct-URL metadata refers to the transient build/staging location.
-                    # Once a package lives in the Global Store, pip freeze should report
-                    # its version (name==version), not a dead file:/// wheel path.
                     for dist_info in temp_dest.glob("*.dist-info"):
+                        _verify_record_hashes(dist_info, temp_dest)
                         direct_url = dist_info / "direct_url.json"
                         if direct_url.is_file():
                             direct_url.unlink(missing_ok=True)
 
+                    dedup_saved = _deduplicate_into_blobs(temp_dest)
                     pkg_hash, pkg_fingerprint = hash_and_fingerprint_directory(temp_dest)
 
                     if final_dir.exists():
                         trash = final_dir.parent / f".trash_{uuid.uuid4().hex}"
                         try:
                             final_dir.rename(trash)
-                            shutil.rmtree(trash, ignore_errors=True)
+                            _rmtree_safe(trash)
                         except OSError as exc:
                             raise RuntimeError(f"Target package directory is currently in use: {final_dir} ({exc})")
 
@@ -436,11 +749,21 @@ def install(
                         "hash": pkg_hash,
                         "fingerprint": pkg_fingerprint,
                         "python_requires": py_req,
+                        "abi_tag": resolved_abi,
+                        "platform_tag": resolved_plat,
+                        "cuda_tag": cuda_var,
+                        "wheel_tags": meta["wheel_tags"],
+                        "requires_dist": meta["requires_dist"],
+                        "provides_extra": meta["provides_extra"],
+                        "size_bytes": total_size,
+                        "install_status": "ready",
+                        "wheel_sha256": wheel_sha256,
+                        "dedup_bytes": dedup_saved,
                     }
                     db.upsert_package(rec)
                     results.append(rec)
                 except Exception:
-                    shutil.rmtree(temp_dest, ignore_errors=True)
+                    _rmtree_safe(temp_dest)
                     raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -549,14 +872,21 @@ def verify_store(full: bool = False, stats: Optional[Dict[str, Any]] = None) -> 
 
 
 def store_size_bytes() -> int:
-    """Calculates total size of all packages in global store."""
+    """Calculates actual unique physical disk usage of all packages and blobs in global store."""
     total = 0
+    seen_inodes = set()
     root = paths.store_root()
     if root.exists():
         for p in root.rglob("*"):
             if p.is_file():
                 try:
-                    total += p.stat().st_size
+                    st = p.stat()
+                    if st.st_ino:
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen_inodes:
+                            continue
+                        seen_inodes.add(key)
+                    total += st.st_size
                 except Exception:
                     pass
     return total
@@ -570,9 +900,16 @@ def cleanup_incomplete() -> int:
         for p in list(store_root.rglob(".tmp_*")) + list(store_root.rglob(".trash_*")):
             if p.is_dir():
                 try:
-                    shutil.rmtree(p, ignore_errors=True)
+                    _rmtree_safe(p)
                     if not p.exists():
                         cleaned += 1
+                except Exception:
+                    pass
+            elif p.is_file():
+                try:
+                    os.chmod(str(p), stat.S_IWRITE | stat.S_IREAD)
+                    p.unlink(missing_ok=True)
+                    cleaned += 1
                 except Exception:
                     pass
     cache_root = paths.cache_root()
@@ -580,7 +917,7 @@ def cleanup_incomplete() -> int:
         for p in cache_root.glob("install_*"):
             if p.is_dir():
                 try:
-                    shutil.rmtree(p, ignore_errors=True)
+                    _rmtree_safe(p)
                     if not p.exists():
                         cleaned += 1
                 except Exception:
@@ -590,7 +927,7 @@ def cleanup_incomplete() -> int:
 
 def prune_unreferenced(dry_run: bool = False) -> List[Tuple[str, str, str, int]]:
     """
-    Safely deletes packages with 0 references across all environments.
+    Safely deletes packages with 0 env, project, and active process lease references.
     Locks each package, re-checks reference count inside the lock, and uses
     atomic rename before deletion so actively-loaded native binaries cannot be half-deleted.
     """
@@ -622,7 +959,7 @@ def prune_unreferenced(dry_run: bool = False) -> List[Tuple[str, str, str, int]]
                     except OSError:
                         # Active process holds locked binary/file handle; skip unsafe deletion
                         continue
-                    shutil.rmtree(trash, ignore_errors=True)
+                    _rmtree_safe(trash)
                     try:
                         if p.parent.exists() and not any(p.parent.iterdir()):
                             p.parent.rmdir()
@@ -632,4 +969,87 @@ def prune_unreferenced(dry_run: bool = False) -> List[Tuple[str, str, str, int]]
                 pruned.append((name, version, build, size))
         except TimeoutError:
             continue
+    if not dry_run and pruned:
+        _cleanup_orphan_blobs()
     return pruned
+
+
+def remove_package_safe(name: str, version: str, build: str, store_path: str, force: bool = False) -> None:
+    """Safely removes a single package from the store under lock using atomic trash rename."""
+    cname = canonicalize_name(name)
+    p = Path(store_path)
+    with _package_lock(cname, str(version), build, timeout=15.0):
+        if not force and db.has_active_lease(cname, str(version), build):
+            raise RuntimeError(f"Package {cname} {version} [{build}] is locked by an active Python process lease.")
+        if p.exists():
+            trash = p.parent / f".trash_{uuid.uuid4().hex}"
+            try:
+                p.rename(trash)
+                _rmtree_safe(trash)
+            except OSError as exc:
+                raise RuntimeError(f"Package is currently in use and cannot be removed: {p} ({exc})")
+            try:
+                if p.parent.exists() and not any(p.parent.iterdir()):
+                    p.parent.rmdir()
+            except Exception:
+                pass
+        db.delete_package(cname, str(version), build)
+        db.remove_all_references_for_package(cname, str(version), build)
+    _cleanup_orphan_blobs()
+
+
+def materialize_package(store_path: str, target_dir: str, mode: str = "hardlink") -> int:
+    """Materializes a stored package into a target directory using Windows hardlinks,
+    symlinks/junctions, or copy fallback. Returns number of linked/copied files."""
+    src_root = Path(store_path)
+    dst_root = Path(target_dir)
+    if not src_root.is_dir():
+        raise FileNotFoundError(f"Store path does not exist: {src_root}")
+    dst_root.mkdir(parents=True, exist_ok=True)
+
+    if mode in ("symlink", "junction"):
+        count = 0
+        for child in src_root.iterdir():
+            target = dst_root / child.name
+            if target.exists() or target.is_symlink():
+                continue
+            if child.is_dir():
+                try:
+                    os.symlink(str(child), str(target), target_is_directory=True)
+                    count += 1
+                    continue
+                except OSError:
+                    if os.name == "nt":
+                        r = run_cmd(["cmd", "/c", "mklink", "/J", str(target), str(child)])
+                        if r.returncode == 0:
+                            count += 1
+                            continue
+            else:
+                try:
+                    os.symlink(str(child), str(target))
+                    count += 1
+                    continue
+                except OSError:
+                    pass
+            # Fallback to hardlink/copy per file
+            if child.is_dir():
+                count += materialize_package(str(child), str(target), mode="hardlink")
+            else:
+                shutil.copy2(str(child), str(target))
+                count += 1
+        return count
+
+    # Default: hardlink each immutable file (falls back to copy2 across volumes)
+    count = 0
+    for _rel, fpath, _sz, _mt in _scan_package_files(src_root):
+        rel_p = Path(_rel)
+        dst_file = dst_root / rel_p
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        if dst_file.exists():
+            continue
+        try:
+            os.link(fpath, str(dst_file))
+        except OSError:
+            shutil.copy2(fpath, str(dst_file))
+        count += 1
+    return count

@@ -7,13 +7,14 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import __version__, db, environments, paths, store
+from . import __version__, db, environments, paths, project, store
 from .hardware import get_hardware_profile
-from .pep440 import SimpleSpecifierSet, parse_requirement
+from .pep440 import SimpleSpecifierSet, canonicalize_name, parse_requirement
 
 BACKUP_FILE = paths.home() / "backup_env.json"
 
@@ -90,6 +91,63 @@ def _deploy_runtime_payload() -> Path:
     return target_sc
 
 
+def _deploy_shims() -> Path:
+    """Deploys project-aware Windows command shims into GPDS_HOME/shims without altering global PATH."""
+    shims_dir = paths.shims_root()
+    shims_dir.mkdir(parents=True, exist_ok=True)
+    py_exe = sys.executable
+
+    if os.name == "nt":
+        pip_shim = (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            "set \"_GPDS_FOUND=0\"\r\n"
+            "set \"_DIR=%CD%\"\r\n"
+            "for /L %%I in (1,1,5) do (\r\n"
+            "  if exist \"!_DIR!\\gpds.toml\" set \"_GPDS_FOUND=1\"\r\n"
+            "  if exist \"%_DIR%\\gpds.toml\" set \"_GPDS_FOUND=1\"\r\n"
+            "  if exist \"%_DIR%\\gpds.lock\" set \"_GPDS_FOUND=1\"\r\n"
+            "  if exist \"%_DIR%\\requirements.txt\" set \"_GPDS_FOUND=1\"\r\n"
+            "  if exist \"%_DIR%\\pyproject.toml\" set \"_GPDS_FOUND=1\"\r\n"
+            ")\r\n"
+            f"\"{py_exe}\" -c \"import os,sys; sys.exit(0 if __import__('gpds.project', fromlist=['find_project_root']).find_project_root() else 1)\" >nul 2>&1\r\n"
+            "if %ERRORLEVEL%==0 (\r\n"
+            f"  \"{py_exe}\" -m gpds.cli pip %*\r\n"
+            "  exit /b %ERRORLEVEL%\r\n"
+            ") else (\r\n"
+            "  set \"GPDS_BYPASS_HOOK=1\"\r\n"
+            f"  \"{py_exe}\" -m pip %*\r\n"
+            "  exit /b %ERRORLEVEL%\r\n"
+            ")\r\n"
+        )
+        # Clean, reliable shim using python project detector without delayed expansion issues
+        pip_shim = (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            "if exist \"%CD%\\gpds.toml\" goto :gpds_pip\r\n"
+            "if exist \"%CD%\\gpds.lock\" goto :gpds_pip\r\n"
+            "if exist \"%CD%\\requirements.txt\" goto :gpds_pip\r\n"
+            "if exist \"%CD%\\pyproject.toml\" goto :gpds_pip\r\n"
+            f"\"{py_exe}\" -c \"import sys; from gpds.project import find_project_root; sys.exit(0 if find_project_root() else 1)\" >nul 2>&1\r\n"
+            "if %ERRORLEVEL%==0 goto :gpds_pip\r\n"
+            "set \"GPDS_BYPASS_HOOK=1\"\r\n"
+            f"\"{py_exe}\" -m pip %*\r\n"
+            "exit /b %ERRORLEVEL%\r\n"
+            ":gpds_pip\r\n"
+            f"\"{py_exe}\" -m gpds.cli pip %*\r\n"
+            "exit /b %ERRORLEVEL%\r\n"
+        )
+        (shims_dir / "pip.cmd").write_text(pip_shim, encoding="utf-8")
+        (shims_dir / "pip3.cmd").write_text(pip_shim, encoding="utf-8")
+        py_shim = (
+            "@echo off\r\n"
+            f"\"{py_exe}\" -m gpds.cli run -- \"{py_exe}\" %*\r\n"
+            "exit /b %ERRORLEVEL%\r\n"
+        )
+        (shims_dir / "gpds-python.cmd").write_text(py_shim, encoding="utf-8")
+    return shims_dir
+
+
 def cmd_setup(args):
     """Initializes GPDS directories, installs sitecustomize.py + runtime, and configures persistent PYTHONPATH."""
     print("=== GPDS Setup ===")
@@ -112,6 +170,8 @@ def cmd_setup(args):
 
     target_sc = _deploy_runtime_payload()
     print(f"Deployed runtime & sitecustomize hook: {target_sc}")
+    shims_dir = _deploy_shims()
+    print(f"Deployed project-aware command shims: {shims_dir}")
 
     parts = [p.strip() for p in current_pp.split(os.pathsep) if p.strip()]
     if not any(p.lower() == gph.lower() for p in parts):
@@ -268,6 +328,7 @@ def cmd_repair(args):
 
     target_sc = _deploy_runtime_payload()
     print(f"Repaired runtime & sitecustomize hook: {target_sc}")
+    _deploy_shims()
 
     current_pp = _get_user_pythonpath()
     parts = [p.strip() for p in current_pp.split(os.pathsep) if p.strip()]
@@ -367,12 +428,12 @@ def cmd_uninstall(args):
             had_refusal = True
             continue
 
-        p = Path(p_path)
-        if p.exists():
-            shutil.rmtree(p, ignore_errors=True)
-        db.delete_package(p_name, p_ver, p_build)
-        db.remove_all_references_for_package(p_name, p_ver, p_build)
-        print(f"Removed {p_name} {p_ver} [{p_build}] from Global Store.")
+        try:
+            store.remove_package_safe(p_name, p_ver, p_build, p_path)
+            print(f"Removed {p_name} {p_ver} [{p_build}] from Global Store.")
+        except Exception as exc:
+            print(f"Error removing {p_name} {p_ver} [{p_build}]: {exc}", file=sys.stderr)
+            had_refusal = True
     return 1 if had_refusal else 0
 
 
@@ -387,6 +448,7 @@ def cmd_install(args):
             build=args.build,
             extra_index_url=args.extra_index_url,
             no_deps=args.no_deps,
+            offline=bool(getattr(args, "offline", False)),
         )
         print(f"Installed {rec['name']} {rec['version']} [{rec.get('build', args.build)}] -> {rec['store_path']}")
 
@@ -404,19 +466,15 @@ def cmd_install(args):
                     "prefix": info["prefix"],
                     "site_packages": info["site_packages"],
                 })
-                existing_bindings = {db.canonicalize_name(p[0]): (p[1], p[2]) for p in db.get_env_packages(env_id)}
-                for item in rec.get("installed_all", [rec]):
-                    name = db.canonicalize_name(item["name"])
-                    version = item["version"]
-                    p_build = item["build"]
-                    store_p = item["store_path"]
-                    old = existing_bindings.get(name)
-                    if old and old != (version, p_build):
-                        db.remove_reference(env_id, name, old[0], old[1])
-                        db.remove_env_package(env_id, name)
-                    db.add_reference(env_id, name, version, p_build)
-                    db.upsert_env_package(env_id, name, version, p_build, store_p)
-                    existing_bindings[name] = (version, p_build)
+                db.bind_env_packages_batch(env_id, rec.get("installed_all", [rec]))
+
+        proj_root = project.find_project_root() if getattr(args, "project", False) or (Path.cwd() / "gpds.toml").is_file() else None
+        if proj_root is not None:
+            all_items = rec.get("installed_all", [rec])
+            manifest_type = "gpds.toml" if (proj_root / "gpds.toml").is_file() else "requirements"
+            db.bind_project_packages_batch(str(proj_root), all_items, manifest_type=manifest_type)
+            if (proj_root / "gpds.toml").is_file():
+                project.update_toml_dependency(proj_root, rec["name"], f"=={rec['version']}")
         return 0
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -437,12 +495,17 @@ def cmd_update(args):
 
 def cmd_list(args):
     """Lists packages stored in the Global Store."""
-    rows = db.list_packages(args.name)
+    rows = db.get_package_details(args.name)
     if not rows:
         print("No packages found in Global Store.")
         return 0
+    ref_counts = db.get_reference_counts_map()
     for r in rows:
-        print(f"{r[0]} {r[1]} [{r[2]}] {r[3]}")
+        name, ver, bld, sp = r[0], r[1], r[2], r[3]
+        sz = r[10]
+        rc = ref_counts.get((name, ver, bld), 0)
+        sz_str = f" {sz / 1024:.1f}KB" if sz is not None else ""
+        print(f"{name} {ver} [{bld}] refs={rc}{sz_str} {sp}")
     return 0
 
 
@@ -479,23 +542,150 @@ def cmd_inspect(args):
     """Inspects active Python interpreter and resolved dependency routing for current directory."""
     print("Python Interpreter: ", sys.executable)
     print("Python Version:     ", sys.version.split()[0])
-    from . import bootstrap
+    from . import bootstrap, resolver
     reqs = bootstrap.scan_project_requirements()
+    constraints = bootstrap.scan_project_constraints()
     env_reqs = bootstrap.load_env_bound_packages(sys.executable)
     print("Project Requirements:    ", reqs if reqs else "(None detected in cwd)")
+    if constraints:
+        print("Project Constraints:     ", constraints)
     print("Environment Bindings:    ", env_reqs if env_reqs else "(None)")
 
     store_pkgs = bootstrap.load_store_packages()
-    resolved, conflicts, _ = bootstrap.resolve_dependency_graph(reqs, store_pkgs, fallback_specs=env_reqs)
-    print(f"Resolved Store Packages ({len(resolved)}):")
-    for p in resolved:
-        print(f"  -> {p}")
-    if conflicts:
-        print(f"Dependency Conflicts ({len(conflicts)}):")
-        for c in conflicts:
+    res = resolver.resolve(reqs, store_pkgs, fallback_specs=env_reqs, constraint_specs=constraints)
+    print(f"Resolved Store Packages ({len(res.resolved_paths)}):")
+    for pkg_name, (ver, bld, sp) in res.selected.items():
+        print(f"  -> {pkg_name}=={ver} [{bld}] ({sp})")
+    if res.cycles:
+        print(f"Circular Dependencies ({len(res.cycles)}):")
+        for cyc in res.cycles:
+            print(f"  ~ {' -> '.join(cyc)}")
+    if res.missing:
+        print(f"Missing Store Packages ({len(res.missing)}):")
+        for m in res.missing:
+            print(f"  ? {m}")
+    if res.runtime_warnings:
+        print(f"Runtime Isolation Warnings ({len(res.runtime_warnings)}):")
+        for w in res.runtime_warnings:
+            print(f"  ! {w}")
+    if res.conflicts:
+        print(f"Dependency Conflicts ({len(res.conflicts)}):")
+        for c in res.conflicts:
             print(f"  ! {c}")
         return 1
     return 0
+
+
+def _resolve_for_cli(specs, constraints, build_pref=None):
+    from . import bootstrap, resolver
+    proj_reqs = list(specs) if specs else bootstrap.scan_project_requirements()
+    proj_cons = list(constraints) if constraints else bootstrap.scan_project_constraints()
+    env_reqs = [] if specs else bootstrap.load_env_bound_packages(sys.executable)
+    store_pkgs = bootstrap.load_store_packages()
+    return proj_reqs, resolver.resolve(
+        proj_reqs,
+        store_pkgs,
+        fallback_specs=env_reqs,
+        constraint_specs=proj_cons,
+        build_preference=build_pref,
+    )
+
+
+def cmd_resolve(args):
+    """Dry-run dependency resolution for project or explicit specs."""
+    reqs, res = _resolve_for_cli(args.specs, getattr(args, "constraint", None), getattr(args, "build", None))
+    if getattr(args, "json", False):
+        payload = {
+            "requirements": reqs,
+            "selected": {k: {"version": str(v[0]), "build": v[1], "store_path": v[2]} for k, v in res.selected.items()},
+            "missing": res.missing,
+            "conflicts": res.conflicts,
+            "cycles": res.cycles,
+            "runtime_warnings": res.runtime_warnings,
+        }
+        print(json.dumps(payload, indent=2))
+        return 1 if res.conflicts else 0
+
+    print("=== GPDS Dependency Resolution ===")
+    print("Input Specs:", reqs if reqs else "(None)")
+    if res.selected:
+        print(f"Resolved ({len(res.selected)}):")
+        for k, (ver, bld, sp) in res.selected.items():
+            print(f"  {k}=={ver} [{bld}] -> {sp}")
+    if res.missing:
+        print(f"Missing ({len(res.missing)}):")
+        for m in res.missing:
+            print(f"  ? {m}")
+    if res.cycles:
+        print(f"Cycles ({len(res.cycles)}):")
+        for cyc in res.cycles:
+            print(f"  ~ {' -> '.join(cyc)}")
+    if res.conflicts:
+        print(f"Conflicts ({len(res.conflicts)}):")
+        for c in res.conflicts:
+            print(f"  ! {c}")
+        return 1
+    return 0
+
+
+def cmd_conflicts(args):
+    """Checks for dependency conflicts, missing packages, cycles, and runtime isolation issues."""
+    _reqs, res = _resolve_for_cli([], None)
+    issues = len(res.conflicts) + len(res.runtime_warnings) + (len(res.missing) if getattr(args, "strict", False) else 0)
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "conflicts": res.conflicts,
+            "missing": res.missing,
+            "cycles": res.cycles,
+            "runtime_warnings": res.runtime_warnings,
+        }, indent=2))
+        return 1 if issues > 0 else 0
+
+    if not res.conflicts and not res.missing and not res.cycles and not res.runtime_warnings:
+        print("No dependency conflicts, missing packages, or isolation issues detected.")
+        return 0
+    if res.conflicts:
+        print(f"Conflicts ({len(res.conflicts)}):")
+        for c in res.conflicts:
+            print(f"  [CONFLICT] {c}")
+    if res.missing:
+        print(f"Missing Store Dependencies ({len(res.missing)}):")
+        for m in res.missing:
+            print(f"  [MISSING]  {m}")
+    if res.cycles:
+        print(f"Circular Dependencies ({len(res.cycles)}):")
+        for cyc in res.cycles:
+            print(f"  [CYCLE]    {' -> '.join(cyc)}")
+    if res.runtime_warnings:
+        print(f"Runtime Isolation Warnings ({len(res.runtime_warnings)}):")
+        for w in res.runtime_warnings:
+            print(f"  [ISOLATION] {w}")
+    return 1 if (res.conflicts or res.runtime_warnings) else 0
+
+
+def cmd_graph(args):
+    """Visualizes the resolved dependency graph as ASCII tree, DOT, or JSON."""
+    from . import resolver
+    specs = [args.package] if getattr(args, "package", None) else []
+    _reqs, res = _resolve_for_cli(specs, None)
+    fmt = getattr(args, "format", "tree")
+    if fmt == "json":
+        print(json.dumps({
+            "nodes": {k: {"version": str(v[0]), "build": v[1]} for k, v in res.selected.items()},
+            "edges": res.edges,
+            "cycles": res.cycles,
+        }, indent=2))
+    elif fmt == "dot":
+        print("digraph gpds {")
+        for parent, deps in res.edges.items():
+            p_ver = res.selected[parent][0] if parent in res.selected else ""
+            for d in deps:
+                d_name = d.split("==", 1)[0]
+                print(f'  "{parent}=={p_ver}" -> "{d}";')
+        print("}")
+    else:
+        print(resolver.format_graph_tree(res))
+    return 1 if res.conflicts else 0
 
 
 def cmd_check(args):
@@ -513,16 +703,249 @@ def cmd_check(args):
     return 1 if (missing > 0 or tmp_dirs) else 0
 
 
+def cmd_init(args):
+    """Initializes a GPDS-managed project with gpds.toml."""
+    target = Path(getattr(args, "path", None) or Path.cwd()).resolve()
+    toml_path = project.init_project(target, name=getattr(args, "name", None))
+    print(f"Initialized GPDS project manifest: {toml_path}")
+    return 0
+
+
+def cmd_run(args):
+    """Runs a command in an isolated project runtime with process leases and separate __pycache__."""
+    cmd = list(args.cmd or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("Error: Specify a command to execute (e.g. 'gpds run -- python main.py').", file=sys.stderr)
+        return 1
+
+    from . import bootstrap, resolver
+    proj_root, proj_reqs, proj_cons, build_pref = bootstrap.scan_project_context()
+    env_reqs = bootstrap.load_env_bound_packages(sys.executable)
+    store_pkgs = bootstrap.load_store_packages()
+    res = resolver.resolve(
+        proj_reqs,
+        store_pkgs,
+        fallback_specs=env_reqs,
+        constraint_specs=proj_cons,
+        build_preference=build_pref,
+    )
+    if res.conflicts:
+        for c in res.conflicts:
+            print(f"GPDS conflict: {c}", file=sys.stderr)
+        return 1
+
+    if proj_root is not None and (proj_root / "gpds.toml").is_file() and res.selected:
+        project.write_lockfile(proj_root, res.selected)
+
+    child_env = dict(os.environ)
+    child_env["GPDS_HOME"] = str(paths.home())
+    if proj_root is not None:
+        child_env["GPDS_PROJECT_ROOT"] = str(proj_root)
+    pycache_dir = project.runtime_pycache_dir(proj_root, fallback_key=sys.executable)
+    child_env["PYTHONPYCACHEPREFIX"] = str(pycache_dir)
+
+    gph = str(paths.home())
+    existing_pp = child_env.get("PYTHONPATH", "")
+    pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
+    if not any(p.lower() == gph.lower() for p in pp_parts):
+        pp_parts.insert(0, gph)
+    child_env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+
+    # Resolve 'python' / 'python3' to sys.executable when appropriate so current interpreter matches
+    if cmd[0] in ("python", "python3") and not os.path.isabs(cmd[0]):
+        cmd[0] = sys.executable
+
+    proj_id = db.resolve_project_id(str(proj_root)) if proj_root else db.resolve_env_id(sys.executable)
+    lease_items = [
+        {"name": name, "version": str(info[0]), "build": info[1]}
+        for name, info in res.selected.items()
+    ]
+    proc = subprocess.Popen(cmd, env=child_env)
+    lease_ids = db.acquire_leases(proc.pid, proj_id, lease_items)
+    try:
+        return proc.wait()
+    finally:
+        db.release_leases(lease_ids=lease_ids)
+
+
+def cmd_pip(args):
+    """Project-aware pip integration without monkeypatching pip internals."""
+    pip_args = list(args.pip_args or [])
+    if not pip_args:
+        print("Error: Specify a pip subcommand (e.g. 'gpds pip install numpy==1.26.4').", file=sys.stderr)
+        return 1
+
+    subcmd = pip_args[0].lower()
+    rest = pip_args[1:]
+    proj_root = project.find_project_root()
+
+    if subcmd == "install":
+        from . import pip_hook
+        # Delegate special flags like --editable / --target / --dry-run to native pip
+        if any(a in ("-e", "--editable", "-t", "--target", "--dry-run", "--prefix", "--root") or a.startswith(("--editable=", "--target=")) for a in rest):
+            sub_env = dict(os.environ)
+            sub_env["GPDS_BYPASS_HOOK"] = "1"
+            return subprocess.run([sys.executable, "-m", "pip", "install", *rest], env=sub_env).returncode
+
+        specs, _rfs = pip_hook.parse_install_arguments(rest)
+        if not specs:
+            sub_env = dict(os.environ)
+            sub_env["GPDS_BYPASS_HOOK"] = "1"
+            return subprocess.run([sys.executable, "-m", "pip", "install", *rest], env=sub_env).returncode
+
+        extra_idx = None
+        build = "default"
+        no_deps = "--no-deps" in rest or "--no-dependencies" in rest
+        offline = "--no-index" in rest or "--offline" in rest
+        for i, tok in enumerate(rest):
+            if tok in ("--extra-index-url", "-i", "--index-url") and i + 1 < len(rest):
+                extra_idx = rest[i + 1]
+                if "download.pytorch.org/whl/" in extra_idx:
+                    tail = extra_idx.rstrip("/").rsplit("/", 1)[-1].lower()
+                    if tail == "cpu" or tail.startswith("cu"):
+                        build = tail
+
+        installed_records = []
+        batch_items = []
+        for spec in specs:
+            try:
+                rec = store.install(
+                    spec=spec,
+                    python=sys.executable,
+                    build=build,
+                    extra_index_url=extra_idx,
+                    no_deps=no_deps,
+                    offline=offline,
+                )
+                batch_items.extend(rec.get("installed_all", [rec]))
+                installed_records.append(rec)
+                print(f"GPDS: Installed {rec['name']}-{rec['version']} [{rec['build']}] -> {rec['store_path']}")
+            except Exception as exc:
+                print(f"GPDS pip install error for '{spec}': {exc}", file=sys.stderr)
+                return 1
+
+        if batch_items:
+            if proj_root is not None:
+                mtype = "gpds.toml" if (proj_root / "gpds.toml").is_file() else "requirements"
+                db.bind_project_packages_batch(str(proj_root), batch_items, manifest_type=mtype)
+                if (proj_root / "gpds.toml").is_file():
+                    for rec in installed_records:
+                        project.update_toml_dependency(proj_root, rec["name"], f"=={rec['version']}")
+            else:
+                env_id = db.resolve_env_id(sys.executable)
+                db.upsert_env({
+                    "id": env_id,
+                    "python": sys.executable,
+                    "version": sys.version.split()[0],
+                    "prefix": sys.prefix,
+                    "site_packages": "",
+                })
+                db.bind_env_packages_batch(env_id, batch_items)
+
+        if installed_records:
+            print("Successfully installed " + ", ".join(f"{r['name']}-{r['version']}" for r in installed_records))
+        return 0
+
+    if subcmd == "uninstall":
+        from . import pip_hook
+        pkgs, _ = pip_hook.parse_install_arguments(rest)
+        names = [canonicalize_name(parse_requirement(p)[0] or p) for p in pkgs if p]
+        if not names:
+            return 1
+        removed = []
+        for cname in names:
+            if proj_root is not None:
+                unbound = db.unbind_project_package(str(proj_root), cname)
+                if unbound:
+                    project.remove_toml_dependency(proj_root, cname)
+                    ver, bld = unbound[0]
+                    rc = db.reference_count(cname, ver, bld)
+                    removed.append(f"{cname}-{ver}")
+                    print(f"GPDS: Unbound {cname} {ver} from project '{proj_root.name}' (remaining refs: {rc}).")
+                    continue
+            env_id = db.resolve_env_id(sys.executable)
+            env_pkgs = {canonicalize_name(r[0]): (r[1], r[2]) for r in db.get_env_packages(env_id)}
+            if cname in env_pkgs:
+                ver, bld = env_pkgs[cname]
+                db.remove_env_package(env_id, cname)
+                db.remove_reference(env_id, cname, ver, bld)
+                rc = db.reference_count(cname, ver, bld)
+                removed.append(f"{cname}-{ver}")
+                print(f"GPDS: Unbound {cname} {ver} from environment (remaining refs: {rc}).")
+        if removed:
+            print("Successfully uninstalled " + ", ".join(removed))
+            return 0
+        print("No matching GPDS-bound packages found.", file=sys.stderr)
+        return 1
+
+    # Inspection commands (list, show, freeze, check, etc.) run against active resolved store paths
+    from . import bootstrap, resolver
+    _root, proj_reqs, proj_cons, build_pref = bootstrap.scan_project_context()
+    env_reqs = bootstrap.load_env_bound_packages(sys.executable)
+    res = resolver.resolve(
+        proj_reqs,
+        bootstrap.load_store_packages(),
+        fallback_specs=env_reqs,
+        constraint_specs=proj_cons,
+        build_preference=build_pref,
+    )
+    sub_env = dict(os.environ)
+    sub_env["GPDS_BYPASS_HOOK"] = "1"
+    existing_pp = [p for p in sub_env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    sub_env["PYTHONPATH"] = os.pathsep.join(list(res.resolved_paths) + existing_pp)
+    return subprocess.run([sys.executable, "-m", "pip", subcmd, *rest], env=sub_env).returncode
+
+
+def cmd_leases(args):
+    """Lists active process leases protecting in-use store packages."""
+    if getattr(args, "clean", False):
+        reaped = db.reap_dead_leases()
+        print(f"Reaped {reaped} stale process lease(s).")
+    leases = db.list_active_leases()
+    if not leases:
+        print("No active process leases.")
+        return 0
+    now = time.time()
+    print(f"Active Process Leases ({len(leases)}):")
+    for _lid, pid, proj_id, pkg, ver, bld, started, _hb in leases:
+        age = max(0.0, now - float(started or now))
+        print(f"  PID={pid:<7} {pkg}=={ver} [{bld}] project={proj_id[:8]} age={age:.1f}s")
+    return 0
+
+
 def cmd_storage(args):
-    """Displays storage usage and package breakdown."""
-    size_bytes = store.store_size_bytes()
-    print(f"Total Store Size: {size_bytes / (1024 * 1024):.2f} MB ({size_bytes} bytes)")
-    pkgs = db.list_packages()
-    envs = db.list_envs()
-    unref = db.get_unreferenced_packages()
-    print(f"Stored Packages:  {len(pkgs)}")
-    print(f"Environments:     {len(envs)}")
-    print(f"Unreferenced:     {len(unref)} (can be cleaned with 'gpds prune')")
+    """Displays comprehensive storage, deduplication, sharing, and reclaimable space metrics."""
+    a = db.get_storage_analytics()
+    actual_disk = store.store_size_bytes()
+    mb = 1024 * 1024
+    print("=== GPDS Storage & Deduplication Report ===")
+    print(f"Total Global Storage (Disk):   {actual_disk / mb:.2f} MB ({actual_disk} bytes)")
+    print(f"Logical Package Storage:       {a['total_logical_bytes'] / mb:.2f} MB")
+    print(f"Blob Deduplication Saved:      {a['dedup_saved_bytes'] / mb:.2f} MB")
+    print(f"Unique Package Storage:        {a['unique_package_bytes'] / mb:.2f} MB")
+    print(f"Shared Package Storage:        {a['shared_package_bytes'] / mb:.2f} MB")
+    print(f"Duplicate Storage Avoided:     {a['duplicate_avoided_bytes'] / mb:.2f} MB")
+    print(f"Stored Packages:               {a['package_count']}")
+    print(f"Registered Environments:       {a['env_count']}")
+    print(f"Registered Projects:           {a['project_count']}")
+    print(f"Unused Packages:               {len(a['unused_packages'])}")
+    print(f"Potential Space Recoverable:   {a['reclaimable_bytes'] / mb:.2f} MB")
+
+    if a["by_version"]:
+        print("\nPackages by Version:")
+        for item in a["by_version"]:
+            print(
+                f"  {item['name']} {item['version']} [{item['build']}]: "
+                f"{item['size_bytes'] / 1024:.1f} KB "
+                f"(projects={item['project_refs']}, envs={item['env_refs']}, leases={item['active_leases']})"
+            )
+
+    if a["projects"]:
+        print("\nProjects Referencing Store:")
+        for _pid, root_p, pname, cnt in a["projects"]:
+            print(f"  {pname} ({root_p}): {cnt} package reference(s)")
     return 0
 
 
@@ -547,6 +970,21 @@ def cmd_cache_clean(args):
         shutil.rmtree(cache, ignore_errors=True)
         cache.mkdir(parents=True, exist_ok=True)
     print("Cache cleaned.")
+    return 0
+
+
+def cmd_cache_list(args):
+    """Lists cached wheels and temporary staging directories."""
+    cache = paths.cache_root()
+    if not cache.exists():
+        print("Cache is empty.")
+        return 0
+    files = [p for p in cache.rglob("*") if p.is_file()]
+    total = sum(p.stat().st_size for p in files)
+    wheels = [p for p in files if p.suffix == ".whl"]
+    print(f"Cache Root:   {cache}")
+    print(f"Total Files:  {len(files)} ({len(wheels)} wheel(s))")
+    print(f"Total Size:   {total / (1024 * 1024):.2f} MB")
     return 0
 
 
@@ -595,10 +1033,29 @@ def main(argv=None):
     p = sub.add_parser("install", help="Install package into Global Store")
     p.add_argument("spec", help="Package specification (e.g. requests>=2.28)")
     p.add_argument("--python", default=None, help="Target Python interpreter")
-    p.add_argument("--build", default="default", help="Build tag (default, cpu, cu124, etc.)")
+    p.add_argument("--build", default="default", help="Build tag (default, auto, cpu, cu124, etc.)")
     p.add_argument("--extra-index-url", default=None, help="Extra package index URL")
     p.add_argument("--no-deps", action="store_true", help="Do not install dependencies")
+    p.add_argument("--offline", action="store_true", help="Reuse local store/wheel cache without network")
+    p.add_argument("--project", action="store_true", help="Bind installed package to the current project")
     p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("init", help="Initialize gpds.toml in current project")
+    p.add_argument("--name", default=None, help="Project name")
+    p.add_argument("--path", default=None, help="Project directory")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("run", help="Run a command inside isolated project runtime with process leases")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (e.g. -- python main.py)")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("pip", help="Run project-aware pip commands against the Global Store")
+    p.add_argument("pip_args", nargs=argparse.REMAINDER, help="Arguments passed to pip")
+    p.set_defaults(func=cmd_pip)
+
+    p = sub.add_parser("leases", help="Show active Python process leases")
+    p.add_argument("--clean", action="store_true", help="Reap leases from exited processes")
+    p.set_defaults(func=cmd_leases)
 
     p = sub.add_parser("update", help="Update package in Global Store")
     p.add_argument("spec", help="Package specification")
@@ -606,7 +1063,7 @@ def main(argv=None):
     p.add_argument("--build", default="default")
     p.set_defaults(func=cmd_update)
 
-    p = sub.add_parser("list", help="List stored packages")
+    p = sub.add_parser("list", aliases=["packages"], help="List stored packages")
     p.add_argument("name", nargs="?", help="Filter by package name")
     p.set_defaults(func=cmd_list)
 
@@ -619,16 +1076,35 @@ def main(argv=None):
     p.set_defaults(func=cmd_integrate)
 
     sub.add_parser("inspect", help="Inspect runtime dependency resolution for cwd").set_defaults(func=cmd_inspect)
+
+    p = sub.add_parser("resolve", help="Dry-run dependency resolution for project or specs")
+    p.add_argument("specs", nargs="*", help="Optional package specifications")
+    p.add_argument("-c", "--constraint", action="append", default=None, help="Constraint specification")
+    p.add_argument("--build", default=None, help="Preferred CUDA/CPU build tag")
+    p.add_argument("--json", action="store_true", help="Output JSON")
+    p.set_defaults(func=cmd_resolve)
+
+    p = sub.add_parser("conflicts", help="Detect dependency conflicts, cycles, and isolation issues")
+    p.add_argument("--strict", action="store_true", help="Treat missing store packages as failure")
+    p.add_argument("--json", action="store_true", help="Output JSON")
+    p.set_defaults(func=cmd_conflicts)
+
+    p = sub.add_parser("graph", help="Visualize dependency graph")
+    p.add_argument("package", nargs="?", help="Optional root package spec")
+    p.add_argument("--format", choices=["tree", "dot", "json"], default="tree", help="Output format")
+    p.set_defaults(func=cmd_graph)
+
     sub.add_parser("check", help="Check database vs filesystem consistency").set_defaults(func=cmd_check)
     sub.add_parser("storage", help="Display storage statistics").set_defaults(func=cmd_storage)
 
-    p = sub.add_parser("prune", help="Safely clean unreferenced packages")
+    p = sub.add_parser("prune", aliases=["gc"], help="Safely clean unreferenced packages")
     p.add_argument("--dry-run", action="store_true", help="Report reclaimable space without deleting")
     p.set_defaults(func=cmd_prune)
 
     p = sub.add_parser("cache", help="Cache management")
     csub = p.add_subparsers(dest="cache_cmd", required=True)
     csub.add_parser("clean", help="Clean staging cache").set_defaults(func=cmd_cache_clean)
+    csub.add_parser("list", help="Show cache usage and cached wheels").set_defaults(func=cmd_cache_list)
 
     p = sub.add_parser("verify", help="Verify package file hashes")
     p.add_argument("--full", action="store_true", help="Re-hash every stored package instead of incremental verification")
