@@ -114,6 +114,61 @@ def parse_install_arguments(args: List[str], options=None) -> Tuple[List[str], L
     return specs, req_files
 
 
+def extract_pip_index_options(args: List[str], options=None):
+    """Extracts (index_url, extra_index_urls, find_links, pre, no_index, inferred_build)
+    preserving primary --index-url separately from --extra-index-url."""
+    index_url: Optional[str] = getattr(options, "index_url", None) if options else None
+    extra_urls: List[str] = list(getattr(options, "extra_index_urls", None) or []) if options else []
+    find_links: List[str] = list(getattr(options, "find_links", None) or []) if options else []
+    pre: bool = bool(getattr(options, "pre", False)) if options else False
+    no_index: bool = bool(getattr(options, "no_index", False)) if options else False
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-i", "--index-url") and i + 1 < len(args):
+            index_url = args[i + 1]
+            i += 2
+            continue
+        if a.startswith("--index-url="):
+            index_url = a.split("=", 1)[1]
+        elif a.startswith("-i") and len(a) > 2:
+            index_url = a[2:]
+        elif a == "--extra-index-url" and i + 1 < len(args):
+            if args[i + 1] not in extra_urls:
+                extra_urls.append(args[i + 1])
+            i += 2
+            continue
+        elif a.startswith("--extra-index-url="):
+            val = a.split("=", 1)[1]
+            if val not in extra_urls:
+                extra_urls.append(val)
+        elif a in ("-f", "--find-links") and i + 1 < len(args):
+            if args[i + 1] not in find_links:
+                find_links.append(args[i + 1])
+            i += 2
+            continue
+        elif a.startswith("--find-links="):
+            val = a.split("=", 1)[1]
+            if val not in find_links:
+                find_links.append(val)
+        elif a == "--pre":
+            pre = True
+        elif a == "--no-index":
+            no_index = True
+        i += 1
+
+    inferred_build = "default"
+    for cand_url in [index_url, *extra_urls]:
+        if cand_url and "download.pytorch.org/whl/" in cand_url:
+            tail = cand_url.rstrip("/").rsplit("/", 1)[-1].lower()
+            if tail == "cpu" or re.match(r"^cu\d{3,4}$", tail):
+                inferred_build = tail
+                break
+
+    return index_url, extra_urls, find_links, pre, no_index, inferred_build
+
+
 def _should_delegate_to_native_pip(options, args: List[str]) -> bool:
     """Delegates editables, custom targets, dry-run, download, or local directory installs to native pip."""
     if options:
@@ -210,34 +265,37 @@ def patch(pip_module) -> bool:
             "site_packages": "",
         })
 
-        extra_urls = getattr(options, "extra_index_urls", None)
-        extra_index = extra_urls[0] if extra_urls else None
+        index_url, extra_urls, find_links, pre, no_index, inferred_build = extract_pip_index_options(args, options)
         no_deps = bool(getattr(options, "ignore_dependencies", False))
-
-        inferred_build = "default"
-        if extra_index and "download.pytorch.org/whl/" in extra_index:
-            tail = extra_index.rstrip("/").rsplit("/", 1)[-1].lower()
-            if tail == "cpu" or re.match(r"^cu\d{3,4}$", tail):
-                inferred_build = tail
 
         installed_records = []
         batch_items = []
-        for spec in specs:
-            try:
-                rec = store.install(
-                    spec=spec,
-                    python=exe,
-                    build=inferred_build,
-                    extra_index_url=extra_index,
-                    no_deps=no_deps,
-                )
-                all_installed = rec.get("installed_all", [rec])
-                batch_items.extend(all_installed)
+        try:
+            rec = store.install(
+                spec=specs,
+                python=exe,
+                build=inferred_build,
+                index_url=index_url,
+                extra_index_urls=extra_urls,
+                find_links=find_links,
+                no_deps=no_deps,
+                offline=no_index,
+                pre=pre,
+            )
+            all_installed = rec.get("installed_all", [rec])
+            batch_items.extend(all_installed)
+            # Track primary requested top-level specs
+            req_names = {canonicalize_name(parse_requirement(s)[0] or s) for s in specs}
+            for item in all_installed:
+                if canonicalize_name(item["name"]) in req_names:
+                    installed_records.append(item)
+            if not installed_records:
                 installed_records.append(rec)
-                print(f"GPDS: Successfully installed {rec['name']}-{rec['version']} [{rec['build']}] -> {rec['store_path']}")
-            except Exception as e:
-                sys.stderr.write(f"GPDS install error for '{spec}': {e}\n")
-                return 1
+            for r in installed_records:
+                print(f"GPDS: Successfully installed {r['name']}-{r['version']} [{r['build']}] -> {r['store_path']}")
+        except Exception as e:
+            sys.stderr.write(f"GPDS install error for '{' '.join(specs)}': {e}\n")
+            return 1
 
         if batch_items:
             if proj_root is not None:

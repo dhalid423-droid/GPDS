@@ -3,7 +3,7 @@ GPDS — Global Python Dependency Store.
 One Global Library Store. Multiple Library Versions. Automatic Dependency Selection.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "paths",
     "db",

@@ -52,22 +52,26 @@ If `gpds` is not on `PATH`, use `python -m gpds.cli`.
 ## Quick start
 
 ```powershell
-# Install a package version into the global store
-gpds install numpy==1.26.4
+# Initialize a project manifest (gpds.toml)
+gpds init
 
-# Show store usage and reference counts
+# Install a package version into the global store and bind to project
+gpds pip install numpy==1.26.4
+
+# Install PyTorch CUDA 12.4 preserving primary --index-url
+gpds pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+
+# Run inside an isolated project runtime (with gpds.lock, isolated __pycache__, and active process leases)
+gpds run -- python app.py
+
+# Show store usage, blob deduplication, and reference counts
 gpds storage
-
-# List stored packages
-gpds list
-
-# Inspect the current project's resolution
-gpds inspect
+gpds leases
 
 # Health checks
 gpds doctor
 gpds check
-gpds verify
+gpds verify --full
 ```
 
 Create a project and declare requirements normally:
@@ -198,8 +202,10 @@ The production suite uses temporary `GPDS_HOME` directories for destructive test
 
 ## Limitations
 
-- `pip install` and `pip uninstall` are the only intercepted pip commands. Other pip commands run natively and see the store only through the active `sys.path`.
+- `pip install` and `pip uninstall` are the only intercepted pip commands via `pip_hook.py` (outside GPDS-managed projects and integrated venvs, native `pip` runs unchanged). Use `gpds pip ...` or add `%LOCALAPPDATA%\GPDS\shims` to `PATH` for project-aware `pip.cmd` shims.
 - Editable installs and installs with custom target/prefix/root directories are delegated to native pip.
+- On Windows NTFS, shared content-addressed blobs use hardlinks; deleting a hardlink requires temporarily clearing read-only attributes on the unlinked entry before restoring `0o444` on remaining blobs.
+- Missing or conflicting project dependencies block silent fallback to system `site-packages` by default; set `GPDS_ALLOW_SYSTEM_FALLBACK=1` to opt in.
 - The persistent integration uses the Windows user environment (`HKCU\Environment`). Restart terminals after `setup`, `disable`, or `repair`.
 - Publishing to PyPI is intentionally not part of the current release process.
 - POSIX/macOS support is architectural only and is not covered by the Windows verification report.

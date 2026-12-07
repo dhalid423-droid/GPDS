@@ -446,6 +446,7 @@ def cmd_install(args):
             spec=args.spec,
             python=_target_python,
             build=args.build,
+            index_url=getattr(args, "index_url", None),
             extra_index_url=args.extra_index_url,
             no_deps=args.no_deps,
             offline=bool(getattr(args, "offline", False)),
@@ -731,9 +732,16 @@ def cmd_run(args):
         constraint_specs=proj_cons,
         build_preference=build_pref,
     )
+    allow_fallback = os.environ.get("GPDS_ALLOW_SYSTEM_FALLBACK") == "1" or bool(getattr(args, "allow_system_fallback", False))
     if res.conflicts:
         for c in res.conflicts:
-            print(f"GPDS conflict: {c}", file=sys.stderr)
+            print(f"GPDS dependency conflict: {c}", file=sys.stderr)
+        return 1
+    if res.missing and not allow_fallback:
+        print("GPDS error: Missing required dependencies in Global Store:", file=sys.stderr)
+        for m in res.missing:
+            print(f"  - {m}", file=sys.stderr)
+        print("Install missing dependencies with 'gpds pip install <spec>' or set GPDS_ALLOW_SYSTEM_FALLBACK=1.", file=sys.stderr)
         return 1
 
     if proj_root is not None and (proj_root / "gpds.toml").is_file() and res.selected:
@@ -762,12 +770,24 @@ def cmd_run(args):
         {"name": name, "version": str(info[0]), "build": info[1]}
         for name, info in res.selected.items()
     ]
-    proc = subprocess.Popen(cmd, env=child_env)
-    lease_ids = db.acquire_leases(proc.pid, proj_id, lease_items)
+    # Acquire pre-launch lease on parent PID before Popen to eliminate GC race window
+    pre_lease_ids, unavail = db.acquire_leases_checked(os.getpid(), proj_id, lease_items)
+    if unavail:
+        db.release_leases(lease_ids=pre_lease_ids)
+        print(f"GPDS error: Package(s) currently unavailable due to concurrent removal: {unavail}", file=sys.stderr)
+        return 1
+    child_lease_ids = []
     try:
+        proc = subprocess.Popen(cmd, env=child_env)
+        child_lease_ids = db.acquire_leases(proc.pid, proj_id, lease_items)
+        db.release_leases(lease_ids=pre_lease_ids)
+        pre_lease_ids = []
         return proc.wait()
     finally:
-        db.release_leases(lease_ids=lease_ids)
+        if pre_lease_ids:
+            db.release_leases(lease_ids=pre_lease_ids)
+        if child_lease_ids:
+            db.release_leases(lease_ids=child_lease_ids)
 
 
 def cmd_pip(args):
@@ -795,36 +815,37 @@ def cmd_pip(args):
             sub_env["GPDS_BYPASS_HOOK"] = "1"
             return subprocess.run([sys.executable, "-m", "pip", "install", *rest], env=sub_env).returncode
 
-        extra_idx = None
-        build = "default"
+        index_url, extra_urls, find_links, pre, no_index, build = pip_hook.extract_pip_index_options(rest)
         no_deps = "--no-deps" in rest or "--no-dependencies" in rest
-        offline = "--no-index" in rest or "--offline" in rest
-        for i, tok in enumerate(rest):
-            if tok in ("--extra-index-url", "-i", "--index-url") and i + 1 < len(rest):
-                extra_idx = rest[i + 1]
-                if "download.pytorch.org/whl/" in extra_idx:
-                    tail = extra_idx.rstrip("/").rsplit("/", 1)[-1].lower()
-                    if tail == "cpu" or tail.startswith("cu"):
-                        build = tail
+        offline = no_index or "--offline" in rest
 
         installed_records = []
         batch_items = []
-        for spec in specs:
-            try:
-                rec = store.install(
-                    spec=spec,
-                    python=sys.executable,
-                    build=build,
-                    extra_index_url=extra_idx,
-                    no_deps=no_deps,
-                    offline=offline,
-                )
-                batch_items.extend(rec.get("installed_all", [rec]))
+        try:
+            rec = store.install(
+                spec=specs,
+                python=sys.executable,
+                build=build,
+                index_url=index_url,
+                extra_index_urls=extra_urls,
+                find_links=find_links,
+                no_deps=no_deps,
+                offline=offline,
+                pre=pre,
+            )
+            all_installed = rec.get("installed_all", [rec])
+            batch_items.extend(all_installed)
+            req_names = {canonicalize_name(parse_requirement(s)[0] or s) for s in specs}
+            for item in all_installed:
+                if canonicalize_name(item["name"]) in req_names:
+                    installed_records.append(item)
+            if not installed_records:
                 installed_records.append(rec)
-                print(f"GPDS: Installed {rec['name']}-{rec['version']} [{rec['build']}] -> {rec['store_path']}")
-            except Exception as exc:
-                print(f"GPDS pip install error for '{spec}': {exc}", file=sys.stderr)
-                return 1
+            for r in installed_records:
+                print(f"GPDS: Installed {r['name']}-{r['version']} [{r['build']}] -> {r['store_path']}")
+        except Exception as exc:
+            print(f"GPDS pip install error for '{' '.join(specs)}': {exc}", file=sys.stderr)
+            return 1
 
         if batch_items:
             if proj_root is not None:
@@ -1034,6 +1055,7 @@ def main(argv=None):
     p.add_argument("spec", help="Package specification (e.g. requests>=2.28)")
     p.add_argument("--python", default=None, help="Target Python interpreter")
     p.add_argument("--build", default="default", help="Build tag (default, auto, cpu, cu124, etc.)")
+    p.add_argument("-i", "--index-url", default=None, help="Primary package index URL")
     p.add_argument("--extra-index-url", default=None, help="Extra package index URL")
     p.add_argument("--no-deps", action="store_true", help="Do not install dependencies")
     p.add_argument("--offline", action="store_true", help="Reuse local store/wheel cache without network")

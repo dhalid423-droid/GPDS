@@ -312,11 +312,35 @@ def resolve_dependency_closure(initial_specs: List[str], store_packages: List[Tu
     return paths_list
 
 
+def _install_missing_dependency_blocker(blocked_names: Set[str], reasons: List[str]) -> None:
+    """Blocks silent fallback to system site-packages for unresolved/conflicting project dependencies."""
+    if not blocked_names:
+        return
+    from importlib.abc import MetaPathFinder
+
+    norm_blocked = {n.replace("-", "_").lower() for n in blocked_names if n}
+    reason_text = "; ".join(reasons[:5])
+
+    class _GPDSMissingDependencyBlocker(MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            top = fullname.split(".", 1)[0].replace("-", "_").lower()
+            if top in norm_blocked:
+                raise ModuleNotFoundError(
+                    f"GPDS strict isolation blocked import of '{fullname}': {reason_text}. "
+                    f"Install into GPDS store (e.g. 'gpds pip install ...') or set GPDS_ALLOW_SYSTEM_FALLBACK=1.",
+                    name=fullname,
+                )
+            return None
+
+    sys.meta_path[:] = [f for f in sys.meta_path if type(f).__name__ != "_GPDSMissingDependencyBlocker"]
+    sys.meta_path.insert(0, _GPDSMissingDependencyBlocker())
+
+
 def activate():
     """
     Core activation function: runs at Python startup, scans project requirements,
-    isolates __pycache__ per runtime, acquires active process leases, and prepends
-    compatible store package paths to sys.path.
+    isolates __pycache__ per runtime, acquires atomic process leases, blocks silent
+    system fallback on missing/conflicting project deps, and binds sys.path.
     """
     if os.environ.get("GPDS_BYPASS_HOOK") == "1" or os.environ.get("GPDS_DISABLE") == "1":
         return
@@ -327,9 +351,6 @@ def activate():
         return
 
     store_pkgs = load_store_packages()
-    if not store_pkgs:
-        return
-
     res = resolver.resolve(
         initial_specs=project_specs,
         store_packages=store_pkgs,
@@ -353,6 +374,26 @@ def activate():
             sys.stderr.write(f"GPDS missing dependency: {m}\n")
         for w in res.runtime_warnings:
             sys.stderr.write(f"GPDS runtime isolation warning: {w}\n")
+
+    allow_fallback = os.environ.get("GPDS_ALLOW_SYSTEM_FALLBACK") == "1"
+    if project_specs and (res.missing or res.conflicts) and not allow_fallback:
+        blocked: Set[str] = set()
+        for m in res.missing:
+            pname = parse_requirement(m.split(" (required by", 1)[0])[0]
+            if pname:
+                blocked.add(pname)
+        if res.conflicts:
+            for raw in project_specs:
+                pname = parse_requirement(raw)[0]
+                if pname and pname not in res.selected:
+                    blocked.add(pname)
+        reasons = list(res.conflicts) + [f"missing {m}" for m in res.missing]
+        _install_missing_dependency_blocker(blocked, reasons)
+        if os.environ.get("GPDS_STRICT") == "1":
+            for r in reasons:
+                sys.stderr.write(f"GPDS strict error: {r}\n")
+            raise SystemExit(1)
+
     if not res.resolved_paths:
         return
 
@@ -363,7 +404,7 @@ def activate():
         except Exception:
             pass
 
-    # Acquire active process leases so concurrent uninstall / GC cannot delete in-use packages
+    # Acquire active process leases atomically BEFORE binding sys.path
     if os.environ.get("GPDS_NO_LEASE") != "1" and res.selected:
         try:
             from . import db as _db
@@ -372,7 +413,23 @@ def activate():
                 {"name": name, "version": str(info[0]), "build": info[1]}
                 for name, info in res.selected.items()
             ]
-            lease_ids = _db.acquire_leases(os.getpid(), pid_str, lease_items)
+            lease_ids, unavail = _db.acquire_leases_checked(os.getpid(), pid_str, lease_items)
+            if unavail:
+                _db.release_leases(lease_ids=lease_ids)
+                # Re-resolve once if GC was mid-deleting an unreferenced package
+                store_pkgs = load_store_packages()
+                res = resolver.resolve(
+                    initial_specs=project_specs,
+                    store_packages=store_pkgs,
+                    fallback_specs=env_specs,
+                    constraint_specs=constraint_specs,
+                    build_preference=build_pref,
+                )
+                lease_items = [
+                    {"name": name, "version": str(info[0]), "build": info[1]}
+                    for name, info in res.selected.items()
+                ]
+                lease_ids, _ = _db.acquire_leases_checked(os.getpid(), pid_str, lease_items)
             if lease_ids:
                 atexit.register(_db.release_leases, None, lease_ids)
         except Exception:
@@ -381,9 +438,10 @@ def activate():
     # Keep sys.path[0] (script directory or cwd) ahead of store packages
     insert_idx = 1 if len(sys.path) > 0 else 0
     for p in reversed(res.resolved_paths):
-        if p in sys.path:
-            sys.path.remove(p)
-        sys.path.insert(insert_idx, p)
+        if Path(p).exists():
+            if p in sys.path:
+                sys.path.remove(p)
+            sys.path.insert(insert_idx, p)
 
 
 def install_pip_finder():

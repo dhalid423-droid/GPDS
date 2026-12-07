@@ -10,7 +10,7 @@ from typing import List
 from . import paths
 from .pep440 import canonicalize_name
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _PACKAGE_EXTRA_COLUMNS = (
     ("abi_tag", "TEXT"),
@@ -92,12 +92,22 @@ def _schema_init(conn):
         conn.execute("""CREATE TABLE IF NOT EXISTS process_leases (
             lease_id TEXT PRIMARY KEY,
             pid INTEGER,
+            process_start_time INTEGER DEFAULT 0,
             project_id TEXT,
             package TEXT,
             version TEXT,
             build TEXT,
             started_at REAL,
             heartbeat_at REAL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS install_transactions (
+            tx_id TEXT PRIMARY KEY,
+            pid INTEGER,
+            process_start_time INTEGER DEFAULT 0,
+            staging_dir TEXT,
+            temp_dir TEXT,
+            spec TEXT,
+            started_at REAL,
+            status TEXT DEFAULT 'active')""")
         conn.execute("""CREATE TABLE IF NOT EXISTS verification_cache (
             package TEXT,
             version TEXT,
@@ -107,13 +117,19 @@ def _schema_init(conn):
             verified_at REAL,
             PRIMARY KEY (package, version, build))""")
 
-        # Migrate existing v1/v2 packages table cleanly without data loss
+        # Migrate existing v1/v2/v3 tables cleanly without data loss
         existing_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(packages)").fetchall()
         }
         for col_name, col_type in _PACKAGE_EXTRA_COLUMNS:
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE packages ADD COLUMN {col_name} {col_type}")
+
+        lease_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(process_leases)").fetchall()
+        }
+        if "process_start_time" not in lease_cols:
+            conn.execute("ALTER TABLE process_leases ADD COLUMN process_start_time INTEGER DEFAULT 0")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_packages_name ON packages (name)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_packages_nvb ON packages (name, version, build)")
@@ -691,32 +707,87 @@ def bind_env_packages_batch(env_id: str, items):
         conn.close()
 
 
-def is_pid_alive(pid: int) -> bool:
-    """Checks whether a process ID is currently alive on Windows or POSIX."""
+def get_process_start_time(pid: int) -> int:
+    """Returns a process creation timestamp token (Windows FILETIME 64-bit int or POSIX /proc starttime)
+    to guard against OS PID reuse."""
+    if not pid or pid <= 0:
+        return 0
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return 0
+            try:
+                ct = wintypes.FILETIME()
+                et = wintypes.FILETIME()
+                kt = wintypes.FILETIME()
+                ut = wintypes.FILETIME()
+                if kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                    return (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return 0
+    else:
+        try:
+            stat_path = Path(f"/proc/{int(pid)}/stat")
+            if stat_path.is_file():
+                txt = stat_path.read_text(encoding="utf-8", errors="ignore")
+                rparen = txt.rfind(")")
+                if rparen != -1:
+                    fields = txt[rparen + 2:].split()
+                    if len(fields) > 19:
+                        return int(fields[19])
+        except Exception:
+            pass
+    return 0
+
+
+def is_pid_alive(pid: int, expected_start_time: int = 0) -> bool:
+    """Checks whether a process ID is currently alive and matches expected_start_time (preventing PID reuse)."""
     if not pid or pid <= 0:
         return False
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
             kernel32 = ctypes.windll.kernel32
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
                 err = kernel32.GetLastError()
-                # Access denied means process exists under another token; invalid param means gone
                 return err == 5
             try:
                 exit_code = ctypes.c_ulong()
-                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                    return exit_code.value == STILL_ACTIVE
-                return False
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                if exit_code.value != STILL_ACTIVE:
+                    return False
+                if expected_start_time:
+                    ct = wintypes.FILETIME()
+                    et = wintypes.FILETIME()
+                    kt = wintypes.FILETIME()
+                    ut = wintypes.FILETIME()
+                    if kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                        actual_st = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+                        if actual_st and actual_st != int(expected_start_time):
+                            return False
+                return True
             finally:
                 kernel32.CloseHandle(handle)
         except Exception:
             return False
     try:
         os.kill(int(pid), 0)
+        if expected_start_time:
+            actual_st = get_process_start_time(pid)
+            if actual_st and actual_st != int(expected_start_time):
+                return False
         return True
     except ProcessLookupError:
         return False
@@ -726,52 +797,197 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _reap_dead_leases_in_conn(conn) -> int:
+    rows = conn.execute("SELECT DISTINCT pid, COALESCE(process_start_time, 0) FROM process_leases").fetchall()
+    dead_pairs = [(r[0], r[1]) for r in rows if not is_pid_alive(r[0], r[1])]
+    if not dead_pairs:
+        return 0
+    total = 0
+    for dpid, dst in dead_pairs:
+        cur = conn.execute(
+            "DELETE FROM process_leases WHERE pid=? AND COALESCE(process_start_time, 0)=?",
+            (dpid, dst),
+        )
+        total += cur.rowcount
+    return total
+
+
 def reap_dead_leases() -> int:
-    """Removes process leases whose owning PID has terminated (crash recovery)."""
+    """Removes process leases whose owning PID has terminated or been reused (crash recovery)."""
     conn = connect()
     try:
-        rows = conn.execute("SELECT DISTINCT pid FROM process_leases").fetchall()
-        dead_pids = [r[0] for r in rows if not is_pid_alive(r[0])]
-        if not dead_pids:
-            return 0
         with conn:
-            placeholders = ",".join("?" for _ in dead_pids)
-            cur = conn.execute(f"DELETE FROM process_leases WHERE pid IN ({placeholders})", dead_pids)
-            return cur.rowcount
+            return _reap_dead_leases_in_conn(conn)
+    finally:
+        conn.close()
+
+
+def acquire_leases_checked(pid: int, project_id: str, items):
+    """Atomically acquires active process leases inside a BEGIN IMMEDIATE transaction.
+
+    Verifies that each package is still 'ready' (not currently being deleted by GC).
+    Returns (lease_ids, unavailable_items).
+    """
+    if not items:
+        return [], []
+    now = time.time()
+    start_time = get_process_start_time(int(pid))
+    conn = connect()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _reap_dead_leases_in_conn(conn)
+            lease_ids = []
+            unavailable = []
+            rows = []
+            for item in items:
+                cname = canonicalize_name(item["name"])
+                ver = str(item["version"])
+                bld = item.get("build", "default")
+                pkg_row = conn.execute(
+                    "SELECT COALESCE(install_status, 'ready') FROM packages WHERE name=? AND version=? AND build=?",
+                    (cname, ver, bld),
+                ).fetchone()
+                if pkg_row is not None and pkg_row[0] == "deleting":
+                    unavailable.append((cname, ver, bld))
+                    continue
+                lid = str(uuid.uuid4())
+                lease_ids.append(lid)
+                rows.append((lid, int(pid), start_time, str(project_id or ""), cname, ver, bld, now, now))
+            if rows:
+                conn.executemany(
+                    """INSERT INTO process_leases
+                       (lease_id, pid, process_start_time, project_id, package, version, build, started_at, heartbeat_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+            conn.execute("COMMIT")
+            return lease_ids, unavailable
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
     finally:
         conn.close()
 
 
 def acquire_leases(pid: int, project_id: str, items) -> List[str]:
     """Acquires active process leases for a list of (name, version, build) items."""
-    if not items:
-        return []
-    now = time.time()
-    lease_ids = []
-    rows = []
-    for item in items:
-        lid = str(uuid.uuid4())
-        lease_ids.append(lid)
-        rows.append((
-            lid,
-            int(pid),
-            str(project_id or ""),
-            canonicalize_name(item["name"]),
-            str(item["version"]),
-            item.get("build", "default"),
-            now,
-            now,
-        ))
+    lease_ids, _unavail = acquire_leases_checked(pid, project_id, items)
+    return lease_ids
+
+
+def try_begin_package_delete(name: str, version: str, build: str = "default") -> bool:
+    """Atomically checks all references + live leases and marks package 'deleting' if unreferenced."""
+    cname = canonicalize_name(name)
+    conn = connect()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _reap_dead_leases_in_conn(conn)
+            env_cnt = conn.execute(
+                "SELECT COUNT(*) FROM package_references WHERE package=? AND version=? AND build=?",
+                (cname, str(version), build),
+            ).fetchone()[0]
+            proj_cnt = conn.execute(
+                "SELECT COUNT(*) FROM project_references WHERE package=? AND version=? AND build=?",
+                (cname, str(version), build),
+            ).fetchone()[0]
+            lease_cnt = conn.execute(
+                "SELECT COUNT(*) FROM process_leases WHERE package=? AND version=? AND build=?",
+                (cname, str(version), build),
+            ).fetchone()[0]
+            if (env_cnt + proj_cnt + lease_cnt) > 0:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                "UPDATE packages SET install_status='deleting' WHERE name=? AND version=? AND build=?",
+                (cname, str(version), build),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
+def abort_package_delete(name: str, version: str, build: str = "default") -> None:
+    cname = canonicalize_name(name)
     conn = connect()
     try:
         with conn:
-            conn.executemany(
-                """INSERT INTO process_leases
-                   (lease_id, pid, project_id, package, version, build, started_at, heartbeat_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                rows,
+            conn.execute(
+                "UPDATE packages SET install_status='ready' WHERE name=? AND version=? AND build=? AND install_status='deleting'",
+                (cname, str(version), build),
             )
-        return lease_ids
+    finally:
+        conn.close()
+
+
+def begin_install_tx(staging_dir: str, spec: str = "") -> str:
+    tx_id = str(uuid.uuid4())
+    pid = os.getpid()
+    st = get_process_start_time(pid)
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO install_transactions
+                   (tx_id, pid, process_start_time, staging_dir, temp_dir, spec, started_at, status)
+                   VALUES (?, ?, ?, ?, '', ?, ?, 'active')""",
+                (tx_id, pid, st, str(staging_dir), str(spec), time.time()),
+            )
+        return tx_id
+    finally:
+        conn.close()
+
+
+def update_install_tx_temp(tx_id: str, temp_dir: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE install_transactions SET temp_dir=? WHERE tx_id=?",
+                (str(temp_dir), tx_id),
+            )
+    finally:
+        conn.close()
+
+
+def finish_install_tx(tx_id: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM install_transactions WHERE tx_id=?", (tx_id,))
+    finally:
+        conn.close()
+
+
+def get_active_install_paths() -> set:
+    """Reaps dead-PID install transactions and returns paths owned by currently running installers."""
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT tx_id, pid, COALESCE(process_start_time, 0), staging_dir, temp_dir FROM install_transactions"
+        ).fetchall()
+        active_paths = set()
+        dead_tx = []
+        for tx_id, pid, st, sdir, tdir in rows:
+            if is_pid_alive(pid, st):
+                if sdir:
+                    active_paths.add(os.path.normcase(os.path.abspath(sdir)))
+                if tdir:
+                    active_paths.add(os.path.normcase(os.path.abspath(tdir)))
+            else:
+                dead_tx.append(tx_id)
+        if dead_tx:
+            with conn:
+                placeholders = ",".join("?" for _ in dead_tx)
+                conn.execute(f"DELETE FROM install_transactions WHERE tx_id IN ({placeholders})", dead_tx)
+        return active_paths
     finally:
         conn.close()
 

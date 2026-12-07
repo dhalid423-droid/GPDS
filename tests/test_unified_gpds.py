@@ -364,6 +364,9 @@ class TestUnifiedGPDS(unittest.TestCase):
         (stale_tmp / "partial.py").write_text("x=1", encoding="utf-8")
         stale_cache = self.gpds_home / "cache" / "install_dead"
         stale_cache.mkdir(parents=True)
+        old_ts = time.time() - 120.0
+        os.utime(stale_tmp, (old_ts, old_ts))
+        os.utime(stale_cache, (old_ts, old_ts))
         db.acquire_leases(999999, "dead-proj", [{"name": "broken", "version": "1.0.0", "build": "default"}])
 
         cleaned = store.cleanup_incomplete()

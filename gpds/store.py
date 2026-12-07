@@ -18,7 +18,7 @@ import uuid
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Union
 
 from . import paths, db
 from .pep440 import canonicalize_name, parse_requirement
@@ -418,6 +418,43 @@ def _deduplicate_into_blobs(pkg_dir: Path) -> int:
     return saved
 
 
+def _ensure_blobs_readonly() -> None:
+    """Ensures all finalized content-addressed blobs retain read-only attributes."""
+    blobs = paths.blobs_root()
+    if not blobs.exists():
+        return
+    ro_mode = stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH
+    for bucket in blobs.iterdir():
+        if not bucket.is_dir():
+            continue
+        for f in bucket.iterdir():
+            if f.is_file() and not f.name.startswith(".tmp_"):
+                try:
+                    os.chmod(str(f), ro_mode)
+                except OSError:
+                    pass
+
+
+def verify_blobs() -> List[Tuple[str, str, str, str]]:
+    """Verifies content-addressed blobs against their SHA-256 filenames."""
+    blobs = paths.blobs_root()
+    if not blobs.exists():
+        return []
+    issues: List[Tuple[str, str, str, str]] = []
+    for bucket in blobs.iterdir():
+        if not bucket.is_dir():
+            continue
+        for f in bucket.iterdir():
+            if f.is_file() and not f.name.startswith(".tmp_"):
+                try:
+                    actual = _file_sha256(f)
+                    if actual != f.name:
+                        issues.append(("blob", f.name[:12], "sha256", f"Corrupted blob {f}: expected {f.name}, got {actual}"))
+                except OSError as exc:
+                    issues.append(("blob", f.name[:12], "sha256", f"Error reading blob {f}: {exc}"))
+    return issues
+
+
 def _cleanup_orphan_blobs() -> int:
     """Removes content-addressed blobs with link count <= 1 (no package references remain)."""
     blobs = paths.blobs_root()
@@ -539,20 +576,26 @@ def _read_record_files(dist: Path, staging: Path) -> List[str]:
 
 
 def install(
-    spec: str,
+    spec: Union[str, List[str]],
     python: Optional[str] = None,
     build: str = "default",
+    index_url: Optional[str] = None,
     extra_index_url: Optional[str] = None,
+    extra_index_urls: Optional[List[str]] = None,
+    find_links: Optional[List[str]] = None,
     no_deps: bool = False,
     offline: bool = False,
+    pre: bool = False,
 ) -> Dict[str, Any]:
     """
-    Installs a package specification into the Global Store atomically.
-    Supports PyTorch CUDA/CPU builds ('auto', 'cpu', 'cu124', etc.),
-    binary extension ABI/platform partitioning, RECORD sha256 verification,
-    wheel caching for offline reuse, and returns metadata for the primary package.
+    Installs one or more package specifications into the Global Store atomically.
+    Preserves primary --index-url, --extra-index-url, --find-links, and --pre.
+    Tracks active install transactions in SQLite so concurrent repair/cleanup
+    never deletes active staging or temp directories.
     """
-    if not spec or not spec.strip():
+    spec_list = [spec] if isinstance(spec, str) else list(spec or [])
+    spec_list = [s.strip() for s in spec_list if s and s.strip()]
+    if not spec_list:
         raise ValueError("Empty package specification.")
 
     paths.ensure_dirs()
@@ -562,7 +605,8 @@ def install(
             raise RuntimeError("No Python interpreter found on system.")
         python = ints[0]["path"]
 
-    req_name, _, req_spec_set, _ = parse_requirement(spec)
+    primary_spec = spec_list[0]
+    req_name, _, req_spec_set, _ = parse_requirement(primary_spec)
     if build == "auto":
         prof = get_hardware_profile()
         build = prof.get("recommended_build", "cpu")
@@ -573,8 +617,8 @@ def install(
         if not ok:
             raise ValueError(f"Build '{build}' incompatible: {msg}")
 
-    # Fast store-hit check for offline or exact no-deps installs
-    if req_name and (offline or no_deps):
+    # Fast store-hit check for single-spec offline or exact no-deps installs
+    if len(spec_list) == 1 and req_name and (offline or no_deps):
         from .pep440 import is_wheel_tag_compatible
         for row in db.list_packages(req_name):
             r_name, r_ver, r_build, r_path, r_hash, r_py_req, _ = row
@@ -584,7 +628,6 @@ def install(
                 continue
             p = Path(r_path)
             if p.exists() and any(p.glob("*.dist-info")):
-                # Verify wheel tag compatibility if WHEEL exists
                 tags_ok = True
                 for di in p.glob("*.dist-info"):
                     wf = di / "WHEEL"
@@ -610,22 +653,35 @@ def install(
                     rec["installed_all"] = [rec]
                     return rec
 
-    idx_url = extra_index_url
-    if not idx_url and ("torch" in (req_name or spec.lower()) or build.lower().startswith("cu")):
-        idx_url = get_pytorch_index_url(build)
+    merged_extras: List[str] = []
+    if extra_index_url and extra_index_url not in merged_extras:
+        merged_extras.append(extra_index_url)
+    for u in (extra_index_urls or []):
+        if u and u not in merged_extras:
+            merged_extras.append(u)
+
+    # Only inject PyTorch index when user did not explicitly supply primary/extra index URLs
+    if not index_url and not merged_extras:
+        any_torch = any("torch" in s.lower() for s in spec_list)
+        if any_torch or build.lower().startswith("cu"):
+            pt_url = get_pytorch_index_url(build)
+            if pt_url:
+                merged_extras.append(pt_url)
 
     wheel_sha256 = None
-    spec_path = Path(spec)
-    if spec_path.is_file() and spec_path.suffix.lower() == ".whl":
-        try:
-            wheel_sha256 = _file_sha256(spec_path)
-        except OSError:
-            wheel_sha256 = None
+    if len(spec_list) == 1:
+        spec_path = Path(primary_spec)
+        if spec_path.is_file() and spec_path.suffix.lower() == ".whl":
+            try:
+                wheel_sha256 = _file_sha256(spec_path)
+            except OSError:
+                wheel_sha256 = None
 
     wheel_cache = paths.cache_root() / "wheels"
     wheel_cache.mkdir(parents=True, exist_ok=True)
     staging = paths.cache_root() / f"install_{uuid.uuid4().hex}"
     staging.mkdir(parents=True, exist_ok=True)
+    tx_id = db.begin_install_tx(str(staging), " ".join(spec_list))
 
     uv_exe = shutil.which("uv")
     sub_env = dict(os.environ)
@@ -640,11 +696,19 @@ def install(
             cmd = [python, "-m", "pip", "install", "--target", str(staging), "--no-user", "--disable-pip-version-check", "--cache-dir", str(wheel_cache)]
             if offline:
                 cmd += ["--no-index", "--find-links", str(wheel_cache)]
-        if idx_url and not offline:
-            cmd += ["--extra-index-url", idx_url]
+        if not offline:
+            if index_url:
+                cmd += ["--index-url", index_url]
+            for eu in merged_extras:
+                cmd += ["--extra-index-url", eu]
+        for fl in (find_links or []):
+            if fl:
+                cmd += ["--find-links", fl]
+        if pre:
+            cmd.append("--pre")
         if no_deps:
-            cmd += ["--no-deps"]
-        cmd.append(spec)
+            cmd.append("--no-deps")
+        cmd.extend(spec_list)
 
         r = run_cmd(cmd, env=sub_env)
         if r.returncode != 0:
@@ -654,7 +718,7 @@ def install(
         results = []
         dists = [p for p in staging.iterdir() if p.is_dir() and p.name.endswith(".dist-info")]
         if not dists:
-            raise RuntimeError(f"No package distributions were staged for '{spec}'.")
+            raise RuntimeError(f"No package distributions were staged for '{' '.join(spec_list)}'.")
 
         staging_resolved = staging.resolve()
 
@@ -696,6 +760,7 @@ def install(
                 final_dir.parent.mkdir(parents=True, exist_ok=True)
                 temp_dest = final_dir.parent / f".tmp_{uuid.uuid4().hex}"
                 temp_dest.mkdir(parents=True, exist_ok=True)
+                db.update_install_tx_temp(tx_id, str(temp_dest))
                 temp_resolved = temp_dest.resolve()
 
                 try:
@@ -766,7 +831,8 @@ def install(
                     _rmtree_safe(temp_dest)
                     raise
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        db.finish_install_tx(tx_id)
+        _rmtree_safe(staging)
 
     primary = None
     if req_name:
@@ -860,6 +926,10 @@ def verify_store(full: bool = False, stats: Optional[Dict[str, Any]] = None) -> 
     if cache_updates:
         db.set_verifications(cache_updates)
 
+    if full:
+        blob_issues = verify_blobs()
+        issues.extend(blob_issues)
+
     if stats is not None:
         stats.update({
             "total": len(rows),
@@ -892,12 +962,32 @@ def store_size_bytes() -> int:
     return total
 
 
-def cleanup_incomplete() -> int:
-    """Removes stale .tmp_* / .trash_* directories in store and stale staging dirs in cache."""
+def cleanup_incomplete(force: bool = False) -> int:
+    """Safely removes orphaned .tmp_* / .trash_* directories and stale staging dirs,
+    never deleting directories owned by currently active install transactions."""
     cleaned = 0
+    active_paths = set() if force else db.get_active_install_paths()
+    now = time.time()
+    grace_sec = 30.0
+
+    def _is_protected(path_obj: Path) -> bool:
+        if force:
+            return False
+        norm = os.path.normcase(os.path.abspath(str(path_obj)))
+        if norm in active_paths:
+            return True
+        try:
+            if now - path_obj.stat().st_mtime < grace_sec:
+                return True
+        except OSError:
+            pass
+        return False
+
     store_root = paths.store_root()
     if store_root.exists():
         for p in list(store_root.rglob(".tmp_*")) + list(store_root.rglob(".trash_*")):
+            if _is_protected(p):
+                continue
             if p.is_dir():
                 try:
                     _rmtree_safe(p)
@@ -915,6 +1005,8 @@ def cleanup_incomplete() -> int:
     cache_root = paths.cache_root()
     if cache_root.exists():
         for p in cache_root.glob("install_*"):
+            if _is_protected(p):
+                continue
             if p.is_dir():
                 try:
                     _rmtree_safe(p)
@@ -928,8 +1020,8 @@ def cleanup_incomplete() -> int:
 def prune_unreferenced(dry_run: bool = False) -> List[Tuple[str, str, str, int]]:
     """
     Safely deletes packages with 0 env, project, and active process lease references.
-    Locks each package, re-checks reference count inside the lock, and uses
-    atomic rename before deletion so actively-loaded native binaries cannot be half-deleted.
+    Uses atomic BEGIN IMMEDIATE state transition ('deleting') + package lock +
+    atomic rename so GC can never race with lease acquisition or active processes.
     """
     unreferenced = db.get_unreferenced_packages()
     pruned = []
@@ -950,14 +1042,14 @@ def prune_unreferenced(dry_run: bool = False) -> List[Tuple[str, str, str, int]]
 
         try:
             with _package_lock(name, version, build, timeout=5.0):
-                if db.reference_count(name, version, build) > 0:
+                if not db.try_begin_package_delete(name, version, build):
                     continue
                 if p.exists():
                     trash = p.parent / f".trash_{uuid.uuid4().hex}"
                     try:
                         p.rename(trash)
                     except OSError:
-                        # Active process holds locked binary/file handle; skip unsafe deletion
+                        db.abort_package_delete(name, version, build)
                         continue
                     _rmtree_safe(trash)
                     try:
@@ -971,6 +1063,7 @@ def prune_unreferenced(dry_run: bool = False) -> List[Tuple[str, str, str, int]]
             continue
     if not dry_run and pruned:
         _cleanup_orphan_blobs()
+        _ensure_blobs_readonly()
     return pruned
 
 
@@ -979,14 +1072,15 @@ def remove_package_safe(name: str, version: str, build: str, store_path: str, fo
     cname = canonicalize_name(name)
     p = Path(store_path)
     with _package_lock(cname, str(version), build, timeout=15.0):
-        if not force and db.has_active_lease(cname, str(version), build):
-            raise RuntimeError(f"Package {cname} {version} [{build}] is locked by an active Python process lease.")
+        if not force and not db.try_begin_package_delete(cname, str(version), build):
+            raise RuntimeError(f"Package {cname} {version} [{build}] is referenced or locked by an active process lease.")
         if p.exists():
             trash = p.parent / f".trash_{uuid.uuid4().hex}"
             try:
                 p.rename(trash)
                 _rmtree_safe(trash)
             except OSError as exc:
+                db.abort_package_delete(cname, str(version), build)
                 raise RuntimeError(f"Package is currently in use and cannot be removed: {p} ({exc})")
             try:
                 if p.parent.exists() and not any(p.parent.iterdir()):
@@ -996,6 +1090,7 @@ def remove_package_safe(name: str, version: str, build: str, store_path: str, fo
         db.delete_package(cname, str(version), build)
         db.remove_all_references_for_package(cname, str(version), build)
     _cleanup_orphan_blobs()
+    _ensure_blobs_readonly()
 
 
 def materialize_package(store_path: str, target_dir: str, mode: str = "hardlink") -> int:
