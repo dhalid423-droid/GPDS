@@ -55,11 +55,9 @@ def _safe_relpath(rel: str) -> Optional[Path]:
 
 
 @contextlib.contextmanager
-def _package_lock(name: str, version: str, build: str, timeout: float = 120.0):
-    """Cross-process exclusive lock for atomic store mutations."""
+def _file_lock(lock_file: Path, label: str, timeout: float = 120.0):
+    """Cross-process exclusive lock on a lockfile."""
     paths.ensure_dirs()
-    key = hashlib.sha256(f"{name}/{version}/{build}".encode("utf-8")).hexdigest()[:16]
-    lock_file = paths.cache_root() / f".lock_{key}.lck"
     fh = open(lock_file, "a+b")
     fh.seek(0)
     if lock_file.stat().st_size == 0:
@@ -81,7 +79,7 @@ def _package_lock(name: str, version: str, build: str, timeout: float = 120.0):
                 acquired = True
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting for store lock on {name} {version} [{build}]")
+                    raise TimeoutError(f"Timed out waiting for lock on {label}")
                 time.sleep(0.05)
         yield
     finally:
@@ -97,6 +95,23 @@ def _package_lock(name: str, version: str, build: str, timeout: float = 120.0):
             except OSError:
                 pass
         fh.close()
+
+
+@contextlib.contextmanager
+def _package_lock(name: str, version: str, build: str, timeout: float = 120.0):
+    """Cross-process exclusive lock for atomic store mutations."""
+    key = hashlib.sha256(f"{name}/{version}/{build}".encode("utf-8")).hexdigest()[:16]
+    lock_file = paths.cache_root() / f".lock_{key}.lck"
+    with _file_lock(lock_file, f"{name} {version} [{build}]", timeout=timeout):
+        yield
+
+
+@contextlib.contextmanager
+def _blob_lock(bucket_hex: str, timeout: float = 60.0):
+    """Per-bucket (256 shards) cross-process lock synchronizing blob creation and orphan GC."""
+    lock_file = paths.cache_root() / f".lock_blob_{bucket_hex}.lck"
+    with _file_lock(lock_file, f"blob bucket {bucket_hex}", timeout=timeout):
+        yield
 
 
 def _scan_package_files(d: Path) -> List[Tuple[str, str, int, int]]:
@@ -361,60 +376,76 @@ def _rmtree_safe(path: Path) -> None:
 def _deduplicate_into_blobs(pkg_dir: Path) -> int:
     """Deduplicates immutable package files >= 512 bytes via content-addressed read-only blobs.
 
-    Returns bytes saved by linking to pre-existing blobs.
+    Synchronized per 2-hex-char bucket so concurrent installs and GC never race on a blob,
+    while unrelated buckets run concurrently. Verifies content hash before publishing.
     """
     blobs = paths.blobs_root()
     blobs.mkdir(parents=True, exist_ok=True)
+    ro_mode = stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH
     saved = 0
     for rel, fpath, size, _mt in _scan_package_files(pkg_dir):
         if size < 512 or ".dist-info/" in rel:
             continue
         p = Path(fpath)
-        h = hashlib.sha256()
-        with open(p, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-        digest = h.hexdigest()
-        blob_dir = blobs / digest[:2]
+        digest = _file_sha256(p)
+        bucket_hex = digest[:2]
+        blob_dir = blobs / bucket_hex
         blob_dir.mkdir(parents=True, exist_ok=True)
         blob_file = blob_dir / digest
 
-        if blob_file.exists():
-            try:
-                tmp_link = p.with_name(f".link_{uuid.uuid4().hex}")
-                os.link(str(blob_file), str(tmp_link))
+        with _blob_lock(bucket_hex, timeout=30.0):
+            if blob_file.exists():
                 try:
-                    os.chmod(str(p), stat.S_IWRITE | stat.S_IREAD)
+                    # Verify existing blob integrity before linking
+                    if _file_sha256(blob_file) != digest:
+                        try:
+                            os.chmod(str(blob_file), stat.S_IWRITE | stat.S_IREAD)
+                        except OSError:
+                            pass
+                        blob_file.unlink(missing_ok=True)
+                    else:
+                        try:
+                            os.chmod(str(blob_file), ro_mode)
+                        except OSError:
+                            pass
+                        tmp_link = p.with_name(f".link_{uuid.uuid4().hex}")
+                        os.link(str(blob_file), str(tmp_link))
+                        try:
+                            os.chmod(str(p), stat.S_IWRITE | stat.S_IREAD)
+                        except OSError:
+                            pass
+                        os.replace(str(tmp_link), str(p))
+                        saved += size
+                        continue
+                except OSError:
+                    tmp_link_p = locals().get("tmp_link")
+                    if tmp_link_p and tmp_link_p.exists():
+                        tmp_link_p.unlink(missing_ok=True)
+                    continue
+
+            # Publish new read-only blob atomically after verifying hash
+            tmp_blob = blob_dir / f".tmp_{uuid.uuid4().hex}"
+            try:
+                shutil.copy2(str(p), str(tmp_blob))
+                if _file_sha256(tmp_blob) != digest:
+                    tmp_blob.unlink(missing_ok=True)
+                    continue
+                try:
+                    os.chmod(str(tmp_blob), ro_mode)
                 except OSError:
                     pass
-                os.replace(str(tmp_link), str(p))
-                saved += size
-                continue
-            except OSError:
-                if tmp_link.exists():
-                    tmp_link.unlink(missing_ok=True)
-                continue
-
-        # First time seeing this content: create read-only blob atomically and link
-        tmp_blob = blob_dir / f".tmp_{uuid.uuid4().hex}"
-        try:
-            shutil.copy2(str(p), str(tmp_blob))
-            try:
-                os.chmod(str(tmp_blob), stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
-            except OSError:
-                pass
-            try:
                 os.replace(str(tmp_blob), str(blob_file))
-            except OSError:
-                tmp_blob.unlink(missing_ok=True)
-            if blob_file.exists():
                 tmp_link = p.with_name(f".link_{uuid.uuid4().hex}")
                 os.link(str(blob_file), str(tmp_link))
                 os.replace(str(tmp_link), str(p))
-        except OSError:
-            if tmp_blob.exists():
-                tmp_blob.unlink(missing_ok=True)
-            continue
+            except OSError:
+                if tmp_blob.exists():
+                    try:
+                        os.chmod(str(tmp_blob), stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+                    tmp_blob.unlink(missing_ok=True)
+                continue
     return saved
 
 
@@ -427,12 +458,16 @@ def _ensure_blobs_readonly() -> None:
     for bucket in blobs.iterdir():
         if not bucket.is_dir():
             continue
-        for f in bucket.iterdir():
-            if f.is_file() and not f.name.startswith(".tmp_"):
-                try:
-                    os.chmod(str(f), ro_mode)
-                except OSError:
-                    pass
+        try:
+            with _blob_lock(bucket.name, timeout=2.0):
+                for f in bucket.iterdir():
+                    if f.is_file() and not f.name.startswith((".tmp_", ".trash_")):
+                        try:
+                            os.chmod(str(f), ro_mode)
+                        except OSError:
+                            pass
+        except TimeoutError:
+            continue
 
 
 def verify_blobs() -> List[Tuple[str, str, str, str]]:
@@ -445,7 +480,7 @@ def verify_blobs() -> List[Tuple[str, str, str, str]]:
         if not bucket.is_dir():
             continue
         for f in bucket.iterdir():
-            if f.is_file() and not f.name.startswith(".tmp_"):
+            if f.is_file() and not f.name.startswith((".tmp_", ".trash_")):
                 try:
                     actual = _file_sha256(f)
                     if actual != f.name:
@@ -456,31 +491,53 @@ def verify_blobs() -> List[Tuple[str, str, str, str]]:
 
 
 def _cleanup_orphan_blobs() -> int:
-    """Removes content-addressed blobs with link count <= 1 (no package references remain)."""
+    """Safely removes content-addressed blobs with link count <= 1 under per-bucket lock."""
     blobs = paths.blobs_root()
     if not blobs.exists():
         return 0
+    ro_mode = stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH
     removed = 0
-    for bucket in blobs.iterdir():
+    now = time.time()
+    for bucket in list(blobs.iterdir()):
         if not bucket.is_dir():
             continue
-        for f in list(bucket.iterdir()):
-            if f.is_file() and not f.name.startswith(".tmp_"):
-                try:
-                    if f.stat().st_nlink <= 1:
+        try:
+            with _blob_lock(bucket.name, timeout=2.0):
+                for f in list(bucket.iterdir()):
+                    if not f.is_file():
+                        continue
+                    if f.name.startswith((".tmp_", ".trash_")):
                         try:
-                            os.chmod(str(f), stat.S_IWRITE | stat.S_IREAD)
+                            if now - f.stat().st_mtime > 30.0:
+                                os.chmod(str(f), stat.S_IWRITE | stat.S_IREAD)
+                                f.unlink(missing_ok=True)
                         except OSError:
                             pass
-                        f.unlink(missing_ok=True)
-                        removed += 1
+                        continue
+                    try:
+                        if f.stat().st_nlink <= 1:
+                            trash = f.with_name(f".trash_{uuid.uuid4().hex}")
+                            f.rename(trash)
+                            try:
+                                os.chmod(str(trash), stat.S_IWRITE | stat.S_IREAD)
+                            except OSError:
+                                pass
+                            trash.unlink(missing_ok=True)
+                            removed += 1
+                        else:
+                            try:
+                                os.chmod(str(f), ro_mode)
+                            except OSError:
+                                pass
+                    except OSError:
+                        pass
+                try:
+                    if not any(bucket.iterdir()):
+                        bucket.rmdir()
                 except OSError:
                     pass
-        try:
-            if not any(bucket.iterdir()):
-                bucket.rmdir()
-        except OSError:
-            pass
+        except TimeoutError:
+            continue
     return removed
 
 
@@ -575,6 +632,121 @@ def _read_record_files(dist: Path, staging: Path) -> List[str]:
     return files_to_move
 
 
+def scripts_dir_for_prefix(prefix) -> Path:
+    """Scripts directory for an interpreter prefix (Windows: Scripts, POSIX: bin)."""
+    return Path(prefix) / ("Scripts" if os.name == "nt" else "bin")
+
+
+def _store_script_names(store_path) -> List[str]:
+    names: List[str] = []
+    for sub in ("bin", "Scripts"):
+        d = Path(store_path) / sub
+        if d.is_dir():
+            for p in sorted(d.iterdir()):
+                if p.is_file() and p.name not in names:
+                    names.append(p.name)
+    return names
+
+
+def user_scripts_dir() -> Optional[Path]:
+    """Per-user scripts directory (where user-site pip installs put launchers)."""
+    try:
+        import sysconfig
+
+        scheme = "nt_user" if os.name == "nt" else "posix_user"
+        p = sysconfig.get_path("scripts", scheme=scheme)
+        if p:
+            return Path(p)
+    except Exception:
+        pass
+    return None
+
+
+def _copy_script_shims(store_path, scripts_dir) -> List[str]:
+    scripts_dir = Path(scripts_dir)
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    copied: List[str] = []
+    for sub in ("bin", "Scripts"):
+        src_dir = Path(store_path) / sub
+        if not src_dir.is_dir():
+            continue
+        for src in sorted(src_dir.iterdir()):
+            if not src.is_file():
+                continue
+            dst = scripts_dir / src.name
+            if dst.exists():
+                # Prior shims may be read-only (copied from read-only blobs);
+                # clear the attribute so the refresh copy can replace them.
+                try:
+                    dst.chmod(stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+                try:
+                    dst.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            shutil.copy2(str(src), str(dst))
+            if os.name != "nt":
+                try:
+                    dst.chmod(dst.stat().st_mode | 0o111)
+                except OSError:
+                    pass
+            if src.name not in copied:
+                copied.append(src.name)
+    return copied
+
+
+def install_script_shims(store_path, scripts_dir) -> List[str]:
+    """Copies a stored package's console scripts into an env's scripts dir.
+
+    Store installs keep entry-point launchers under ``<store_path>/bin``
+    (uv ``--target`` layout) or ``Scripts`` (pip ``--target`` layout).
+    Native pip exposes the same launchers in the environment's scripts
+    directory, so GPDS copies (never moves) them there on binding.
+    When the target scripts dir is not writable (common for system
+    interpreters, where pip itself falls back to the user site), the
+    per-user scripts directory is used instead.
+    Returns the shim file names copied; failures raise OSError to caller.
+    """
+    try:
+        return _copy_script_shims(store_path, scripts_dir)
+    except OSError:
+        fallback = user_scripts_dir()
+        if fallback is None or Path(fallback) == Path(scripts_dir):
+            raise
+        return _copy_script_shims(store_path, fallback)
+
+
+def remove_script_shims(store_path, scripts_dir) -> List[str]:
+    """Removes console-script shims previously copied for a stored package.
+
+    Shims may live in the primary scripts dir or in the per-user fallback
+    dir (see install_script_shims), so both locations are cleaned.
+    """
+    removed: List[str] = []
+    dirs = [Path(scripts_dir)]
+    fallback = user_scripts_dir()
+    if fallback is not None and Path(fallback) not in dirs:
+        dirs.append(Path(fallback))
+    for name in _store_script_names(store_path):
+        was_present = False
+        for d in dirs:
+            target = d / name
+            try:
+                if target.exists():
+                    was_present = True
+                    try:
+                        target.chmod(stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if was_present:
+            removed.append(name)
+    return removed
+
+
 def install(
     spec: Union[str, List[str]],
     python: Optional[str] = None,
@@ -583,6 +755,9 @@ def install(
     extra_index_url: Optional[str] = None,
     extra_index_urls: Optional[List[str]] = None,
     find_links: Optional[List[str]] = None,
+    constraint_files: Optional[List[str]] = None,
+    only_binary: Optional[List[str]] = None,
+    no_binary: Optional[List[str]] = None,
     no_deps: bool = False,
     offline: bool = False,
     pre: bool = False,
@@ -597,6 +772,21 @@ def install(
     spec_list = [s.strip() for s in spec_list if s and s.strip()]
     if not spec_list:
         raise ValueError("Empty package specification.")
+
+    # pip format-control flags arrive as bool/str/list depending on the
+    # caller (e.g. `--no-binary` without a value). Normalize to lists:
+    # True -> [":all:"], False/None -> [], str -> [str].
+    def _norm_format_control(val):
+        if val is True:
+            return [":all:"]
+        if not val:
+            return []
+        if isinstance(val, str):
+            return [val]
+        return list(val)
+
+    only_binary = _norm_format_control(only_binary)
+    no_binary = _norm_format_control(no_binary)
 
     paths.ensure_dirs()
     if python is None:
@@ -704,6 +894,15 @@ def install(
         for fl in (find_links or []):
             if fl:
                 cmd += ["--find-links", fl]
+        for cf in (constraint_files or []):
+            if cf:
+                cmd += ["--constraint", str(Path(cf).resolve()) if Path(cf).exists() else cf]
+        for ob in (only_binary or []):
+            if ob:
+                cmd += ["--only-binary", ob]
+        for nb in (no_binary or []):
+            if nb:
+                cmd += ["--no-binary", nb]
         if pre:
             cmd.append("--pre")
         if no_deps:
@@ -1082,11 +1281,16 @@ def remove_package_safe(name: str, version: str, build: str, store_path: str, fo
             except OSError as exc:
                 db.abort_package_delete(cname, str(version), build)
                 raise RuntimeError(f"Package is currently in use and cannot be removed: {p} ({exc})")
-            try:
-                if p.parent.exists() and not any(p.parent.iterdir()):
-                    p.parent.rmdir()
-            except Exception:
-                pass
+            store_root = paths.store_root()
+            parent = p.parent
+            while parent.exists() and parent != store_root:
+                if any(parent.iterdir()):
+                    break
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
         db.delete_package(cname, str(version), build)
         db.remove_all_references_for_package(cname, str(version), build)
     _cleanup_orphan_blobs()

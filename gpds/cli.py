@@ -429,7 +429,13 @@ def cmd_uninstall(args):
             continue
 
         try:
-            store.remove_package_safe(p_name, p_ver, p_build, p_path)
+            for e in db.list_envs():
+                if e[3]:
+                    store.remove_script_shims(p_path, store.scripts_dir_for_prefix(e[3]))
+        except Exception:
+            pass
+        try:
+            store.remove_package_safe(p_name, p_ver, p_build, p_path, force=bool(getattr(args, "force", False)))
             print(f"Removed {p_name} {p_ver} [{p_build}] from Global Store.")
         except Exception as exc:
             print(f"Error removing {p_name} {p_ver} [{p_build}]: {exc}", file=sys.stderr)
@@ -441,33 +447,41 @@ def cmd_install(args):
     """Installs a package into the Global Store."""
     try:
         from . import environments as _envs
-        _target_python = _envs._resolve_target_python(args.python) if args.python else None
+        # Default to the current interpreter: an explicit `gpds install` is
+        # an intentional GPDS action, so it must bind the invoking env.
+        # (`_resolve_target_python(None)` already returns sys.executable.)
+        _target_python = _envs._resolve_target_python(args.python)
         rec = store.install(
             spec=args.spec,
             python=_target_python,
             build=args.build,
             index_url=getattr(args, "index_url", None),
             extra_index_url=args.extra_index_url,
+            constraint_files=getattr(args, "constraint", None),
             no_deps=args.no_deps,
             offline=bool(getattr(args, "offline", False)),
         )
         print(f"Installed {rec['name']} {rec['version']} [{rec.get('build', args.build)}] -> {rec['store_path']}")
 
-        if args.python:
-            from . import environments, db
-            python = _target_python
-            info = environments.probe_python(python)
-            if info:
-                exe = info["executable"]
-                env_id = db.resolve_env_id(exe)
-                db.upsert_env({
-                    "id": env_id,
-                    "python": exe,
-                    "version": info["version"],
-                    "prefix": info["prefix"],
-                    "site_packages": info["site_packages"],
-                })
-                db.bind_env_packages_batch(env_id, rec.get("installed_all", [rec]))
+        from . import environments, db
+        info = environments.probe_python(_target_python)
+        if info:
+            exe = info["executable"]
+            env_id = db.resolve_env_id(exe)
+            db.upsert_env({
+                "id": env_id,
+                "python": exe,
+                "version": info["version"],
+                "prefix": info["prefix"],
+                "site_packages": info["site_packages"],
+            })
+            db.bind_env_packages_batch(env_id, rec.get("installed_all", [rec]))
+            scripts_dir = store.scripts_dir_for_prefix(info["prefix"])
+            for item in rec.get("installed_all", [rec]):
+                try:
+                    store.install_script_shims(item["store_path"], scripts_dir)
+                except Exception as exc:
+                    print(f"Warning: could not install console scripts for {item['name']}: {exc}", file=sys.stderr)
 
         proj_root = project.find_project_root() if getattr(args, "project", False) or (Path.cwd() / "gpds.toml").is_file() else None
         if proj_root is not None:
@@ -486,8 +500,29 @@ def cmd_update(args):
     """Updates a package or installs newest version into Global Store."""
     print(f"Updating '{args.spec}' in Global Store...")
     try:
-        rec = store.install(spec=args.spec, python=args.python, build=args.build)
+        from . import environments as _envs
+
+        _target_python = _envs._resolve_target_python(args.python)
+        rec = store.install(spec=args.spec, python=_target_python, build=args.build)
         print(f"Updated {rec['name']} to version {rec['version']} [{rec['build']}] -> {rec['store_path']}")
+        info = environments.probe_python(_target_python)
+        if info:
+            exe = info["executable"]
+            env_id = db.resolve_env_id(exe)
+            db.upsert_env({
+                "id": env_id,
+                "python": exe,
+                "version": info["version"],
+                "prefix": info["prefix"],
+                "site_packages": info["site_packages"],
+            })
+            db.bind_env_packages_batch(env_id, rec.get("installed_all", [rec]))
+            scripts_dir = store.scripts_dir_for_prefix(info["prefix"])
+            for item in rec.get("installed_all", [rec]):
+                try:
+                    store.install_script_shims(item["store_path"], scripts_dir)
+                except Exception as exc:
+                    print(f"Warning: could not install console scripts for {item['name']}: {exc}", file=sys.stderr)
         return 0
     except Exception as e:
         print(f"Error updating '{args.spec}': {e}", file=sys.stderr)
@@ -815,9 +850,9 @@ def cmd_pip(args):
             sub_env["GPDS_BYPASS_HOOK"] = "1"
             return subprocess.run([sys.executable, "-m", "pip", "install", *rest], env=sub_env).returncode
 
-        index_url, extra_urls, find_links, pre, no_index, build = pip_hook.extract_pip_index_options(rest)
+        opts = pip_hook.extract_pip_install_options(rest)
         no_deps = "--no-deps" in rest or "--no-dependencies" in rest
-        offline = no_index or "--offline" in rest
+        offline = opts["no_index"] or "--offline" in rest
 
         installed_records = []
         batch_items = []
@@ -825,13 +860,16 @@ def cmd_pip(args):
             rec = store.install(
                 spec=specs,
                 python=sys.executable,
-                build=build,
-                index_url=index_url,
-                extra_index_urls=extra_urls,
-                find_links=find_links,
+                build=opts["inferred_build"],
+                index_url=opts["index_url"],
+                extra_index_urls=opts["extra_index_urls"],
+                find_links=opts["find_links"],
+                constraint_files=opts["constraint_files"],
+                only_binary=opts["only_binary"],
+                no_binary=opts["no_binary"],
                 no_deps=no_deps,
                 offline=offline,
-                pre=pre,
+                pre=opts["pre"],
             )
             all_installed = rec.get("installed_all", [rec])
             batch_items.extend(all_installed)
@@ -1057,6 +1095,7 @@ def main(argv=None):
     p.add_argument("--build", default="default", help="Build tag (default, auto, cpu, cu124, etc.)")
     p.add_argument("-i", "--index-url", default=None, help="Primary package index URL")
     p.add_argument("--extra-index-url", default=None, help="Extra package index URL")
+    p.add_argument("-c", "--constraint", action="append", default=None, help="Constraint file path")
     p.add_argument("--no-deps", action="store_true", help="Do not install dependencies")
     p.add_argument("--offline", action="store_true", help="Reuse local store/wheel cache without network")
     p.add_argument("--project", action="store_true", help="Bind installed package to the current project")

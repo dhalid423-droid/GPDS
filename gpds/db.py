@@ -10,7 +10,7 @@ from typing import List
 from . import paths
 from .pep440 import canonicalize_name
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _PACKAGE_EXTRA_COLUMNS = (
     ("abi_tag", "TEXT"),
@@ -142,6 +142,10 @@ def _schema_init(conn):
         conn.execute("CREATE INDEX IF NOT EXISTS idx_project_refs_pkg ON project_references (package, version, build)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leases_pid ON process_leases (pid)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_leases_pkg ON process_leases (package, version, build)")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_leases_unique "
+            "ON process_leases (pid, process_start_time, package, version, build)"
+        )
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
@@ -707,6 +711,36 @@ def bind_env_packages_batch(env_id: str, items):
         conn.close()
 
 
+_WIN32_KERNEL32 = None
+
+
+def _get_win32_kernel32():
+    """Returns a kernel32 WinDLL instance with explicit 64-bit-safe argtypes and restype."""
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is not None:
+        return _WIN32_KERNEL32
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    _WIN32_KERNEL32 = k32
+    return k32
+
+
 def get_process_start_time(pid: int) -> int:
     """Returns a process creation timestamp token (Windows FILETIME 64-bit int or POSIX /proc starttime)
     to guard against OS PID reuse."""
@@ -717,19 +751,19 @@ def get_process_start_time(pid: int) -> int:
             import ctypes
             from ctypes import wintypes
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-            if not handle:
+            k32 = _get_win32_kernel32()
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle or handle == wintypes.HANDLE(-1).value:
                 return 0
             try:
                 ct = wintypes.FILETIME()
                 et = wintypes.FILETIME()
                 kt = wintypes.FILETIME()
                 ut = wintypes.FILETIME()
-                if kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                if k32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
                     return (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
             finally:
-                kernel32.CloseHandle(handle)
+                k32.CloseHandle(handle)
         except Exception:
             return 0
     else:
@@ -757,14 +791,15 @@ def is_pid_alive(pid: int, expected_start_time: int = 0) -> bool:
             from ctypes import wintypes
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-            if not handle:
-                err = kernel32.GetLastError()
-                return err == 5
+            ERROR_ACCESS_DENIED = 5
+            k32 = _get_win32_kernel32()
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle or handle == wintypes.HANDLE(-1).value:
+                err = ctypes.get_last_error()
+                return err == ERROR_ACCESS_DENIED
             try:
-                exit_code = ctypes.c_ulong()
-                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                exit_code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                     return False
                 if exit_code.value != STILL_ACTIVE:
                     return False
@@ -773,13 +808,13 @@ def is_pid_alive(pid: int, expected_start_time: int = 0) -> bool:
                     et = wintypes.FILETIME()
                     kt = wintypes.FILETIME()
                     ut = wintypes.FILETIME()
-                    if kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                    if k32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
                         actual_st = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
                         if actual_st and actual_st != int(expected_start_time):
                             return False
                 return True
             finally:
-                kernel32.CloseHandle(handle)
+                k32.CloseHandle(handle)
         except Exception:
             return False
     try:
@@ -822,10 +857,12 @@ def reap_dead_leases() -> int:
         conn.close()
 
 
-def acquire_leases_checked(pid: int, project_id: str, items):
+def acquire_leases_checked(pid: int, project_id: str, items, require_ready: bool = True):
     """Atomically acquires active process leases inside a BEGIN IMMEDIATE transaction.
 
-    Verifies that each package is still 'ready' (not currently being deleted by GC).
+    When require_ready=True, verifies that each package exists in 'packages', has
+    install_status='ready', and exists on disk before issuing a lease.
+    Deduplicates on (pid, process_start_time, package, version, build).
     Returns (lease_ids, unavailable_items).
     """
     if not items:
@@ -846,15 +883,29 @@ def acquire_leases_checked(pid: int, project_id: str, items):
                 ver = str(item["version"])
                 bld = item.get("build", "default")
                 pkg_row = conn.execute(
-                    "SELECT COALESCE(install_status, 'ready') FROM packages WHERE name=? AND version=? AND build=?",
+                    "SELECT COALESCE(install_status, 'ready'), store_path FROM packages WHERE name=? AND version=? AND build=?",
                     (cname, ver, bld),
                 ).fetchone()
-                if pkg_row is not None and pkg_row[0] == "deleting":
+                if require_ready:
+                    if pkg_row is None or pkg_row[0] != "ready" or not pkg_row[1] or not Path(pkg_row[1]).exists():
+                        unavailable.append((cname, ver, bld))
+                        continue
+                elif pkg_row is not None and pkg_row[0] == "deleting":
                     unavailable.append((cname, ver, bld))
                     continue
-                lid = str(uuid.uuid4())
-                lease_ids.append(lid)
-                rows.append((lid, int(pid), start_time, str(project_id or ""), cname, ver, bld, now, now))
+
+                existing = conn.execute(
+                    """SELECT lease_id FROM process_leases
+                       WHERE pid=? AND process_start_time=? AND package=? AND version=? AND build=?""",
+                    (int(pid), start_time, cname, ver, bld),
+                ).fetchone()
+                if existing:
+                    conn.execute("UPDATE process_leases SET heartbeat_at=? WHERE lease_id=?", (now, existing[0]))
+                    lease_ids.append(existing[0])
+                else:
+                    lid = str(uuid.uuid4())
+                    lease_ids.append(lid)
+                    rows.append((lid, int(pid), start_time, str(project_id or ""), cname, ver, bld, now, now))
             if rows:
                 conn.executemany(
                     """INSERT INTO process_leases
@@ -873,7 +924,7 @@ def acquire_leases_checked(pid: int, project_id: str, items):
 
 def acquire_leases(pid: int, project_id: str, items) -> List[str]:
     """Acquires active process leases for a list of (name, version, build) items."""
-    lease_ids, _unavail = acquire_leases_checked(pid, project_id, items)
+    lease_ids, _unavail = acquire_leases_checked(pid, project_id, items, require_ready=False)
     return lease_ids
 
 

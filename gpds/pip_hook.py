@@ -114,14 +114,21 @@ def parse_install_arguments(args: List[str], options=None) -> Tuple[List[str], L
     return specs, req_files
 
 
-def extract_pip_index_options(args: List[str], options=None):
-    """Extracts (index_url, extra_index_urls, find_links, pre, no_index, inferred_build)
-    preserving primary --index-url separately from --extra-index-url."""
+def extract_pip_install_options(args: List[str], options=None) -> dict:
+    """Extracts all pip install options including primary --index-url, --extra-index-url,
+    --find-links, -c/--constraint files, --only-binary, --no-binary, --pre, and --no-index."""
     index_url: Optional[str] = getattr(options, "index_url", None) if options else None
     extra_urls: List[str] = list(getattr(options, "extra_index_urls", None) or []) if options else []
     find_links: List[str] = list(getattr(options, "find_links", None) or []) if options else []
+    constraint_files: List[str] = list(getattr(options, "constraints", None) or []) if options else []
+    only_binary: List[str] = []
+    no_binary: List[str] = []
     pre: bool = bool(getattr(options, "pre", False)) if options else False
     no_index: bool = bool(getattr(options, "no_index", False)) if options else False
+
+    def _add_unique(lst: List[str], val: str):
+        if val and val not in lst:
+            lst.append(val)
 
     i = 0
     while i < len(args):
@@ -135,23 +142,37 @@ def extract_pip_index_options(args: List[str], options=None):
         elif a.startswith("-i") and len(a) > 2:
             index_url = a[2:]
         elif a == "--extra-index-url" and i + 1 < len(args):
-            if args[i + 1] not in extra_urls:
-                extra_urls.append(args[i + 1])
+            _add_unique(extra_urls, args[i + 1])
             i += 2
             continue
         elif a.startswith("--extra-index-url="):
-            val = a.split("=", 1)[1]
-            if val not in extra_urls:
-                extra_urls.append(val)
+            _add_unique(extra_urls, a.split("=", 1)[1])
         elif a in ("-f", "--find-links") and i + 1 < len(args):
-            if args[i + 1] not in find_links:
-                find_links.append(args[i + 1])
+            _add_unique(find_links, args[i + 1])
             i += 2
             continue
         elif a.startswith("--find-links="):
-            val = a.split("=", 1)[1]
-            if val not in find_links:
-                find_links.append(val)
+            _add_unique(find_links, a.split("=", 1)[1])
+        elif a in ("-c", "--constraint") and i + 1 < len(args):
+            _add_unique(constraint_files, args[i + 1])
+            i += 2
+            continue
+        elif a.startswith("--constraint="):
+            _add_unique(constraint_files, a.split("=", 1)[1])
+        elif a.startswith("-c") and len(a) > 2:
+            _add_unique(constraint_files, a[2:])
+        elif a == "--only-binary" and i + 1 < len(args):
+            _add_unique(only_binary, args[i + 1])
+            i += 2
+            continue
+        elif a.startswith("--only-binary="):
+            _add_unique(only_binary, a.split("=", 1)[1])
+        elif a == "--no-binary" and i + 1 < len(args):
+            _add_unique(no_binary, args[i + 1])
+            i += 2
+            continue
+        elif a.startswith("--no-binary="):
+            _add_unique(no_binary, a.split("=", 1)[1])
         elif a == "--pre":
             pre = True
         elif a == "--no-index":
@@ -166,7 +187,61 @@ def extract_pip_index_options(args: List[str], options=None):
                 inferred_build = tail
                 break
 
-    return index_url, extra_urls, find_links, pre, no_index, inferred_build
+    return {
+        "index_url": index_url,
+        "extra_index_urls": extra_urls,
+        "find_links": find_links,
+        "constraint_files": constraint_files,
+        "only_binary": only_binary,
+        "no_binary": no_binary,
+        "pre": pre,
+        "no_index": no_index,
+        "inferred_build": inferred_build,
+    }
+
+
+def extract_pip_index_options(args: List[str], options=None):
+    """Backwards-compatible tuple wrapper returning (index_url, extra_urls, find_links, pre, no_index, inferred_build)."""
+    opts = extract_pip_install_options(args, options)
+    return (
+        opts["index_url"],
+        opts["extra_index_urls"],
+        opts["find_links"],
+        opts["pre"],
+        opts["no_index"],
+        opts["inferred_build"],
+    )
+
+
+# Source archives delegate to native pip (they must build into the target
+# env). Prebuilt .whl files deliberately do NOT delegate: they are immutable
+# artifacts routed into the Global Store (store.install tracks wheel_sha256).
+_LOCAL_ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".zip", ".bz2", ".xz")
+
+
+def _is_local_install_path(a: str) -> bool:
+    """True when a pip arg is a local directory/archive path in any path form.
+
+    Covers relative (``.``, ``./pkg``, ``.\\pkg.whl``), POSIX-style and
+    Windows drive/UNC absolute paths (``C:\\pkg``, ``\\\\share\\pkg``).
+    Bare distribution names are never local paths, even when a same-named
+    directory exists in the cwd (pip treats those as index names).
+    """
+    if not a or a.startswith("-") or "://" in a:
+        return False
+    if a in (".", ".."):
+        return True
+    lowered = a.lower()
+    if lowered.endswith(_LOCAL_ARCHIVE_SUFFIXES) and os.path.isfile(a):
+        return True
+    has_separator = ("/" in a) or ("\\" in a)
+    if not has_separator:
+        return False
+    if os.path.isdir(a):
+        return True
+    # Path-like archive references delegate even when missing so pip
+    # produces its native error instead of a garbled store install.
+    return lowered.endswith(_LOCAL_ARCHIVE_SUFFIXES)
 
 
 def _should_delegate_to_native_pip(options, args: List[str]) -> bool:
@@ -180,11 +255,7 @@ def _should_delegate_to_native_pip(options, args: List[str]) -> bool:
             return True
         if getattr(options, "prefix_path", None) or getattr(options, "root_path", None):
             return True
-    for a in args:
-        if a in (".", "./") or a.startswith((".", "/", "\\")):
-            if os.path.isdir(a) or a.endswith((".tar.gz", ".zip")):
-                return True
-    return False
+    return any(_is_local_install_path(a) for a in args)
 
 
 def _is_integrated_venv() -> bool:
@@ -199,6 +270,38 @@ def _is_integrated_venv() -> bool:
         return any((Path(p) / "gpds.pth").is_file() for p in candidates if p)
     except Exception:
         return False
+
+
+def _current_scripts_dir() -> Optional[Path]:
+    """Scripts directory of the interpreter running pip (native pip parity)."""
+    try:
+        import sysconfig
+
+        scripts = sysconfig.get_path("scripts")
+        return Path(scripts) if scripts else None
+    except Exception:
+        return None
+
+
+def _shim_console_scripts(store_path: str) -> None:
+    scripts_dir = _current_scripts_dir()
+    if scripts_dir is None:
+        return
+    try:
+        store.install_script_shims(store_path, scripts_dir)
+    except Exception as exc:
+        if os.environ.get("GPDS_DEBUG"):
+            sys.stderr.write(f"GPDS console-script shim warning for {store_path}: {exc}\n")
+
+
+def _unshim_console_scripts(store_path: str) -> None:
+    scripts_dir = _current_scripts_dir()
+    if scripts_dir is None:
+        return
+    try:
+        store.remove_script_shims(store_path, scripts_dir)
+    except Exception:
+        pass
 
 
 def _active_project_root() -> Optional[Path]:
@@ -265,7 +368,7 @@ def patch(pip_module) -> bool:
             "site_packages": "",
         })
 
-        index_url, extra_urls, find_links, pre, no_index, inferred_build = extract_pip_index_options(args, options)
+        opts = extract_pip_install_options(args, options)
         no_deps = bool(getattr(options, "ignore_dependencies", False))
 
         installed_records = []
@@ -274,13 +377,16 @@ def patch(pip_module) -> bool:
             rec = store.install(
                 spec=specs,
                 python=exe,
-                build=inferred_build,
-                index_url=index_url,
-                extra_index_urls=extra_urls,
-                find_links=find_links,
+                build=opts["inferred_build"],
+                index_url=opts["index_url"],
+                extra_index_urls=opts["extra_index_urls"],
+                find_links=opts["find_links"],
+                constraint_files=opts["constraint_files"],
+                only_binary=opts["only_binary"],
+                no_binary=opts["no_binary"],
                 no_deps=no_deps,
-                offline=no_index,
-                pre=pre,
+                offline=opts["no_index"],
+                pre=opts["pre"],
             )
             all_installed = rec.get("installed_all", [rec])
             batch_items.extend(all_installed)
@@ -306,6 +412,8 @@ def patch(pip_module) -> bool:
                         project.update_toml_dependency(proj_root, rec["name"], f"=={rec['version']}")
             if integrated_venv or proj_root is None:
                 db.bind_env_packages_batch(env_id, batch_items)
+            for item in batch_items:
+                _shim_console_scripts(item["store_path"])
 
         if installed_records:
             summary = ", ".join(f"{r['name']}-{r['version']}" for r in installed_records)
@@ -345,6 +453,7 @@ def patch(pip_module) -> bool:
                 orig_name, version, p_build, _store_p = proj_pkg_map[norm_name]
                 db.unbind_project_package(str(proj_root), norm_name)
                 project.remove_toml_dependency(proj_root, norm_name)
+                _unshim_console_scripts(_store_p)
                 uninstalled.append(f"{orig_name}-{version}")
                 did_unbind = True
                 print(f"GPDS: Unbound {orig_name} {version} from project '{proj_root.name}'.")
@@ -355,6 +464,7 @@ def patch(pip_module) -> bool:
                 orig_name, version, p_build, _store_p = env_pkg_map[norm_name]
                 db.remove_env_package(env_id, norm_name)
                 db.remove_reference(env_id, norm_name, version, p_build)
+                _unshim_console_scripts(_store_p)
                 if not did_unbind:
                     uninstalled.append(f"{orig_name}-{version}")
                     print(f"GPDS: Unbound {orig_name} {version} from current environment.")

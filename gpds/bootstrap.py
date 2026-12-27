@@ -404,18 +404,20 @@ def activate():
         except Exception:
             pass
 
-    # Acquire active process leases atomically BEFORE binding sys.path
+    # Acquire active process leases atomically BEFORE binding sys.path (fail-closed)
     if os.environ.get("GPDS_NO_LEASE") != "1" and res.selected:
+        from . import db as _db
+        pid_str = _db.resolve_project_id(str(proj_root)) if proj_root else _db.resolve_env_id(sys.executable)
+        lease_ids: List[str] = []
         try:
-            from . import db as _db
-            pid_str = _db.resolve_project_id(str(proj_root)) if proj_root else _db.resolve_env_id(sys.executable)
             lease_items = [
                 {"name": name, "version": str(info[0]), "build": info[1]}
                 for name, info in res.selected.items()
             ]
-            lease_ids, unavail = _db.acquire_leases_checked(os.getpid(), pid_str, lease_items)
+            lease_ids, unavail = _db.acquire_leases_checked(os.getpid(), pid_str, lease_items, require_ready=True)
             if unavail:
                 _db.release_leases(lease_ids=lease_ids)
+                lease_ids = []
                 # Re-resolve once if GC was mid-deleting an unreferenced package
                 store_pkgs = load_store_packages()
                 res = resolver.resolve(
@@ -425,15 +427,29 @@ def activate():
                     constraint_specs=constraint_specs,
                     build_preference=build_pref,
                 )
-                lease_items = [
-                    {"name": name, "version": str(info[0]), "build": info[1]}
-                    for name, info in res.selected.items()
-                ]
-                lease_ids, _ = _db.acquire_leases_checked(os.getpid(), pid_str, lease_items)
+                if res.selected:
+                    lease_items = [
+                        {"name": name, "version": str(info[0]), "build": info[1]}
+                        for name, info in res.selected.items()
+                    ]
+                    lease_ids, unavail = _db.acquire_leases_checked(os.getpid(), pid_str, lease_items, require_ready=True)
+            if unavail:
+                _db.release_leases(lease_ids=lease_ids)
+                raise RuntimeError(f"Unable to acquire process leases for unavailable packages: {unavail}")
             if lease_ids:
                 atexit.register(_db.release_leases, None, lease_ids)
-        except Exception:
-            pass
+        except Exception as exc:
+            if lease_ids:
+                try:
+                    _db.release_leases(lease_ids=lease_ids)
+                except Exception:
+                    pass
+            sys.stderr.write(f"GPDS lease acquisition error (fail-closed): {exc}\n")
+            if project_specs:
+                _install_missing_dependency_blocker(set(res.selected.keys()), [f"lease failure: {exc}"])
+            if os.environ.get("GPDS_STRICT") == "1" or (proj_root is not None and (proj_root / "gpds.toml").is_file()):
+                raise SystemExit(1)
+            return
 
     # Keep sys.path[0] (script directory or cwd) ahead of store packages
     insert_idx = 1 if len(sys.path) > 0 else 0

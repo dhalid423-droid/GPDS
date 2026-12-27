@@ -295,7 +295,6 @@ def resolve(
         direct_extras.setdefault(name, set()).update(extras)
 
     best_conflicts: List[str] = []
-    missing_transitive: Set[str] = set()
     req_cache: Dict[str, List[str]] = {}
     steps = 0
     MAX_STEPS = 6000
@@ -318,7 +317,9 @@ def resolve(
         processed_extras: Dict[str, Set[str]],
         edges: Dict[str, List[str]],
         rdist_map: Dict[str, Optional[List[str]]],
-    ) -> Optional[Tuple[Dict[str, Tuple[Any, str, str]], Dict[str, List[str]]]]:
+        branch_missing: Set[str],
+        require_complete: bool,
+    ) -> Optional[Tuple[Dict[str, Tuple[Any, str, str]], Dict[str, List[str]], Set[str]]]:
         nonlocal steps
         steps += 1
         if steps > MAX_STEPS:
@@ -348,7 +349,9 @@ def resolve(
                         if d_marker and not evaluate_marker(d_marker, extras=new_ex):
                             continue
                         if d_name not in by_name:
-                            missing_transitive.add(f"{d_name}{d_spec_set} (required by {pkg}=={chosen_ver})")
+                            if require_complete:
+                                return None
+                            branch_missing.add(f"{d_name}{d_spec_set} (required by {pkg}=={chosen_ver})")
                             continue
                         constraints.setdefault(d_name, []).append((d_spec_set, f"{pkg}=={chosen_ver}"))
                         extras_map.setdefault(d_name, set()).update(d_extras)
@@ -364,7 +367,7 @@ def resolve(
                     details = "; ".join(f"{str(sp) or '*'} ({src})" for sp, src in constraints.get(pkg, []))
                     best_conflicts.append(f"Conflict for '{pkg}': version {info[0]} fails [{details}]")
                     return None
-            return chosen, edges
+            return chosen, edges, branch_missing
 
         pkg = queue[0]
         rest_queue = queue[1:]
@@ -386,6 +389,7 @@ def resolve(
             new_edges = {k: list(v) for k, v in edges.items()}
             new_rdist = dict(rdist_map)
             new_rdist[pkg] = rdist
+            new_branch_missing = set(branch_missing)
             new_queue = list(rest_queue)
 
             parent_extras = set(new_extras.get(pkg, set()))
@@ -401,12 +405,14 @@ def resolve(
                 if d_marker and not evaluate_marker(d_marker, extras=parent_extras):
                     continue
                 if d_name not in by_name:
-                    missing_transitive.add(f"{d_name}{d_spec_set} (required by {pkg}=={ver})")
+                    if require_complete:
+                        conflict_found = True
+                        break
+                    new_branch_missing.add(f"{d_name}{d_spec_set} (required by {pkg}=={ver})")
                     continue
 
                 pkg_edges.append(f"{d_name}{d_spec_set}")
                 new_constraints.setdefault(d_name, []).append((d_spec_set, f"{pkg}=={ver}"))
-                prev_d_ex = new_extras.get(d_name, set())
                 new_extras.setdefault(d_name, set()).update(d_extras)
 
                 if d_name in new_chosen:
@@ -427,23 +433,39 @@ def resolve(
                 continue
 
             new_edges[pkg] = pkg_edges
-            sol = _solve(new_queue, new_chosen, new_constraints, new_extras, new_processed, new_edges, new_rdist)
+            sol = _solve(
+                new_queue,
+                new_chosen,
+                new_constraints,
+                new_extras,
+                new_processed,
+                new_edges,
+                new_rdist,
+                new_branch_missing,
+                require_complete,
+            )
             if sol is not None:
                 return sol
 
         return None
 
-    solved = _solve(direct_order, {}, direct_constraints, direct_extras, {}, {}, {})
-    all_missing = missing_direct + sorted(missing_transitive)
+    # Pass 1: prefer a complete resolution with zero missing transitive dependencies
+    solved = _solve(direct_order, {}, direct_constraints, direct_extras, {}, {}, {}, set(), True)
+    if solved is None:
+        steps = 0
+        best_conflicts.clear()
+        # Pass 2: allow partial resolution to report exact missing transitive deps of best branch
+        solved = _solve(direct_order, {}, direct_constraints, direct_extras, {}, {}, {}, set(), False)
 
     if solved is None:
         return ResolutionResult(
             resolved_paths=[],
             conflicts=best_conflicts[:10],
-            missing=all_missing,
+            missing=missing_direct,
         )
 
-    solution, raw_edges = solved
+    solution, raw_edges, winning_missing = solved
+    all_missing = missing_direct + sorted(winning_missing)
     resolved_edges: Dict[str, List[str]] = {}
     for parent, deps in raw_edges.items():
         resolved_edges[parent] = [
