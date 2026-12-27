@@ -31,6 +31,17 @@ pip uninstall requests
 
 ---
 
+## Resumable Downloads
+
+A network drop or killed process mid-install no longer loses downloaded bytes:
+
+- **Direct URL installs** (`pip install https://example.org/pkg-1.0-py3-none-any.whl`): GPDS downloads through its resumable downloader first. Progress is saved as `<file>.part` plus a JSON sidecar (ETag/total size) in the wheel cache; the next attempt sends an HTTP `Range` request and continues from the last byte received. Servers without Range support restart cleanly, and changed upstream files (ETag mismatch) are discarded safely.
+- **Index installs** (`pip install torch`): transient network errors are retried automatically (3 attempts with backoff). Wheels completed before the interruption stay in the persistent wheel cache and are reused — only the missing wheels download again.
+- Set `GPDS_NO_RESUME=1` to disable both resumable downloads and install retries.
+- `gpds cache clean` also clears leftover `.part` downloads.
+
+---
+
 ## GPDS CLI Reference
 
 ### Package & Project Operations

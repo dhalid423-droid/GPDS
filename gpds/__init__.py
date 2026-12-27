@@ -16,4 +16,5 @@ __all__ = [
     "resolver",
     "pip_hook",
     "cli",
+    "resume",
 ]

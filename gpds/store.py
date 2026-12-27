@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple, Union
 
-from . import paths, db
+from . import paths, db, resume as _resume
 from .pep440 import canonicalize_name, parse_requirement
 from .hardware import (
     detect_wheel_cuda_variant,
@@ -747,6 +747,40 @@ def remove_script_shims(store_path, scripts_dir) -> List[str]:
     return removed
 
 
+def _direct_url_of(spec: str) -> Optional[str]:
+    s = str(spec).strip()
+    if " @ " in s:
+        return s.split(" @ ", 1)[1].strip()
+    if s.startswith(("http://", "https://")):
+        return s
+    return None
+
+
+def _resolve_direct_url_specs(spec_list, wheel_cache):
+    """Pre-download direct-URL wheel/archive specs with resumable downloads.
+
+    If the network drops mid-download, the ``.part`` file in the wheel
+    cache keeps every byte fetched; the next install resumes with an
+    HTTP Range request instead of starting over. Named/index specs keep
+    the uv/pip path, whose completed wheels are likewise reused from
+    the persistent wheel cache when install is retried.
+    """
+    if os.environ.get("GPDS_NO_RESUME") == "1":
+        return spec_list
+    from urllib.parse import urlparse
+
+    resolved = []
+    for s in spec_list:
+        url = _direct_url_of(s)
+        lname = Path(urlparse(url).path).name if url else ""
+        if url and lname.lower().endswith((".whl", ".tar.gz", ".tgz", ".zip")):
+            local = _resume.download_resumable(url, Path(wheel_cache) / lname)
+            resolved.append(str(local))
+        else:
+            resolved.append(s)
+    return resolved
+
+
 def install(
     spec: Union[str, List[str]],
     python: Optional[str] = None,
@@ -858,6 +892,11 @@ def install(
             if pt_url:
                 merged_extras.append(pt_url)
 
+    if not offline:
+        _early_wheel_cache = paths.cache_root() / "wheels"
+        _early_wheel_cache.mkdir(parents=True, exist_ok=True)
+        spec_list = _resolve_direct_url_specs(spec_list, _early_wheel_cache)
+
     wheel_sha256 = None
     if len(spec_list) == 1:
         spec_path = Path(primary_spec)
@@ -909,8 +948,26 @@ def install(
             cmd.append("--no-deps")
         cmd.extend(spec_list)
 
-        r = run_cmd(cmd, env=sub_env)
-        if r.returncode != 0:
+        # Retry transient network failures: completed wheels stay in the
+        # persistent wheel cache, so a retry continues from downloaded
+        # packages instead of starting the whole install over.
+        attempts = 1 if os.environ.get("GPDS_NO_RESUME") == "1" else 3
+        r = None
+        for attempt in range(1, attempts + 1):
+            r = run_cmd(cmd, env=sub_env)
+            if r.returncode == 0:
+                break
+            err_text = (r.stderr or "") + "\n" + (r.stdout or "")
+            if attempt < attempts and _resume.is_transient_network_error(err_text):
+                delay = min(30, 2 * (2 ** attempt))
+                print(
+                    f"GPDS: transient download error (attempt {attempt}/{attempts}); "
+                    f"retrying in {delay}s (completed wheels reused from cache)..."
+                )
+                shutil.rmtree(staging, ignore_errors=True)
+                staging.mkdir(parents=True, exist_ok=True)
+                time.sleep(delay)
+                continue
             raise RuntimeError(f"Package installation failed: {r.stderr.strip() or r.stdout.strip()}")
 
         abi_tag = get_python_abi_tag(python)
