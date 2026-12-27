@@ -63,11 +63,13 @@ class GPDSTestIsolatedBase(unittest.TestCase):
         self.gpds_home = self.tmp / "gpds_home"
         self.gpds_home.mkdir(parents=True, exist_ok=True)
         self._old_home = os.environ.get("GPDS_HOME")
+        self._old_no_global = os.environ.get("GPDS_NO_GLOBAL_ENV")
         # Some subprocess tests (for example `gpds repair`) write the real
         # user PYTHONPATH. Snapshot it here so tearDown can undo that.
         from gpds import cli
         self._old_user_pythonpath = cli._get_user_pythonpath()
         os.environ["GPDS_HOME"] = str(self.gpds_home)
+        os.environ["GPDS_NO_GLOBAL_ENV"] = "1"
         paths.ensure_dirs()
         # Copy gpds package into isolated GPDS_HOME for clean subprocesses
         src_pkg = Path(paths.__file__).parent
@@ -80,6 +82,10 @@ class GPDSTestIsolatedBase(unittest.TestCase):
             os.environ.pop("GPDS_HOME", None)
         else:
             os.environ["GPDS_HOME"] = self._old_home
+        if self._old_no_global is None:
+            os.environ.pop("GPDS_NO_GLOBAL_ENV", None)
+        else:
+            os.environ["GPDS_NO_GLOBAL_ENV"] = self._old_no_global
         # Undo any persistent PYTHONPATH change made by subprocess tests.
         try:
             from gpds import cli

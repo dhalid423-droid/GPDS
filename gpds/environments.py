@@ -370,3 +370,143 @@ def is_integrated(python_or_venv: Optional[str] = None) -> bool:
         return (Path(info["site_packages"]) / "gpds.pth").exists()
     except Exception:
         return False
+
+
+def _package_compatible_for_target(store_path: str, target_version: str) -> bool:
+    sp = Path(store_path)
+    if not sp.is_dir():
+        return False
+    parts = [int(x) for x in target_version.split(".")[:2] if x.isdigit()]
+    if len(parts) < 2:
+        return True
+    t_major, t_minor = parts[0], parts[1]
+    t_abi = f"cp{t_major}{t_minor}"
+    from .pep440 import SimpleSpecifierSet, parse_version
+
+    for dist in sp.glob("*.dist-info"):
+        meta = dist / "METADATA"
+        if meta.is_file():
+            try:
+                for line in meta.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not line.strip():
+                        break
+                    if line.startswith("Requires-Python:"):
+                        spec = line.split(":", 1)[1].strip()
+                        if spec and not SimpleSpecifierSet(spec).contains(parse_version(target_version)):
+                            return False
+            except Exception:
+                pass
+        wf = dist / "WHEEL"
+        if wf.is_file():
+            try:
+                tags = [
+                    line.split(":", 1)[1].strip().lower()
+                    for line in wf.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if line.startswith("Tag:")
+                ]
+                if tags:
+                    ok = False
+                    for tag in tags:
+                        tparts = tag.split("-")
+                        if len(tparts) < 3:
+                            ok = True
+                            break
+                        py_tag, abi_tag = tparts[0], tparts[1]
+                        if abi_tag in ("none", t_abi):
+                            ok = True
+                            break
+                        if abi_tag == "abi3" and py_tag.startswith("cp") and len(py_tag) >= 4:
+                            try:
+                                min_maj = int(py_tag[2])
+                                min_min = int(py_tag[3:])
+                                if (t_major, t_minor) >= (min_maj, min_min):
+                                    ok = True
+                                    break
+                            except ValueError:
+                                pass
+                    if not ok:
+                        return False
+            except Exception:
+                pass
+    return True
+
+
+def bind_env_from_global(python_or_venv: str, source_python: Optional[str] = None) -> Tuple[int, List[str]]:
+    """Binds compatible GPDS packages from source_python's bindings into target venv/python
+    without re-downloading or copying package files."""
+    src_exe = _resolve_target_python(source_python)
+    dst_exe = _resolve_target_python(python_or_venv)
+    src_info = probe_python(src_exe)
+    dst_info = probe_python(dst_exe)
+    if not dst_info:
+        raise RuntimeError(f"Cannot probe target python executable: {dst_exe}")
+
+    src_env_id = db.resolve_env_id(src_info["executable"] if src_info else src_exe)
+    dst_env_id = db.resolve_env_id(dst_info["executable"])
+    db.upsert_env({
+        "id": dst_env_id,
+        "python": dst_info["executable"],
+        "version": dst_info["version"],
+        "prefix": dst_info["prefix"],
+        "site_packages": dst_info["site_packages"],
+    })
+
+    src_rows = db.get_env_packages(src_env_id)
+    compat_items = []
+    skipped: List[str] = []
+    for pkg_name, ver, bld, sp in src_rows:
+        if _package_compatible_for_target(sp, dst_info["version"]):
+            compat_items.append({
+                "name": pkg_name,
+                "version": ver,
+                "build": bld,
+                "store_path": sp,
+            })
+        else:
+            skipped.append(f"{pkg_name}=={ver} [{bld}]")
+
+    if compat_items:
+        from . import store
+
+        db.bind_env_packages_batch(dst_env_id, compat_items)
+        scripts_dir = store.scripts_dir_for_prefix(dst_info["prefix"])
+        for item in compat_items:
+            try:
+                store.install_script_shims(item["store_path"], scripts_dir)
+            except Exception:
+                pass
+    return len(compat_items), skipped
+
+
+def create_integrated_venv(
+    venv_dir: str,
+    python: Optional[str] = None,
+    from_global: bool = False,
+) -> Dict[str, Any]:
+    """Creates (if missing) and GPDS-integrates a virtual environment, optionally binding
+    compatible packages from the base interpreter's GPDS bindings with zero downloads."""
+    target = Path(venv_dir).resolve()
+    base_py = _resolve_target_python(python)
+    venv_py = target / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    created = False
+    if not venv_py.is_file():
+        env = dict(os.environ)
+        env["GPDS_BYPASS_HOOK"] = "1"
+        r = subprocess.run([base_py, "-m", "venv", str(target)], env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"Failed to create venv at {target}: {(r.stderr or r.stdout).strip()}")
+        created = True
+
+    exe, sp = integrate(str(target))
+    bound = 0
+    skipped: List[str] = []
+    if from_global:
+        bound, skipped = bind_env_from_global(str(target), source_python=base_py)
+    return {
+        "venv": str(target),
+        "python": exe,
+        "site_packages": sp,
+        "created": created,
+        "bound": bound,
+        "skipped": skipped,
+    }

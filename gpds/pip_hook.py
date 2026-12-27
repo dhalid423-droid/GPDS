@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Set, Tuple
 
-from . import db, project, store
+from . import db, paths, project, store
 from .pep440 import canonicalize_name, parse_requirement, parse_version
 
 MIN_SUPPORTED_PIP_VERSION = "20.0"
@@ -244,6 +244,29 @@ def _is_local_install_path(a: str) -> bool:
     return lowered.endswith(_LOCAL_ARCHIVE_SUFFIXES)
 
 
+def _is_pip_self_upgrade(args: List[str]) -> bool:
+    """True when the command only targets pip itself (e.g. pip install --upgrade pip)."""
+    positional = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in _VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        positional.append(a)
+        i += 1
+    if not positional:
+        return False
+    return all(canonicalize_name(parse_requirement(p)[0] or p) == "pip" for p in positional)
+
+
+def _should_global_route() -> bool:
+    return os.environ.get("GPDS_FORCE_HOOK") == "1" or paths.is_global_pip_enabled()
+
+
 def _should_delegate_to_native_pip(options, args: List[str]) -> bool:
     """Delegates editables, custom targets, dry-run, download, or local directory installs to native pip."""
     if options:
@@ -351,8 +374,11 @@ def patch(pip_module) -> bool:
 
         proj_root = _active_project_root()
         integrated_venv = _is_integrated_venv()
-        if proj_root is None and not integrated_venv and os.environ.get("GPDS_FORCE_HOOK") != "1":
-            # Outside GPDS-managed projects and integrated venvs, preserve native pip behavior
+        if proj_root is None and not integrated_venv and not _should_global_route():
+            # Outside GPDS-managed projects, integrated venvs, and global-pip mode, preserve native pip
+            return original_install_run(self, options, args)
+
+        if proj_root is None and _is_pip_self_upgrade(args):
             return original_install_run(self, options, args)
 
         specs, _req_files = parse_install_arguments(args, options)
@@ -426,7 +452,7 @@ def patch(pip_module) -> bool:
 
         proj_root = _active_project_root()
         integrated_venv = _is_integrated_venv()
-        if proj_root is None and not integrated_venv and os.environ.get("GPDS_FORCE_HOOK") != "1":
+        if proj_root is None and not integrated_venv and not _should_global_route():
             return original_uninstall_run(self, options, args)
 
         env_id, _exe, _py_ver, _prefix = get_environment_info()

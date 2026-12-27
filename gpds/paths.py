@@ -58,6 +58,43 @@ def bootstrap_path() -> Path:
     return home() / "bootstrap.py"
 
 
+def config_path() -> Path:
+    return home() / "config.json"
+
+
+def load_config() -> dict:
+    import json
+    p = config_path()
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(updates: dict) -> Path:
+    import json
+    p = config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = load_config()
+    data.update(updates)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return p
+
+
+def is_global_pip_enabled() -> bool:
+    env_val = os.environ.get("GPDS_GLOBAL_PIP")
+    if env_val == "1":
+        return True
+    if env_val == "0":
+        return False
+    return bool(load_config().get("global_pip", False))
+
+
 def ensure_dirs():
     for p in [
         home(),

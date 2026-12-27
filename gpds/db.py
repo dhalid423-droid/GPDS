@@ -10,7 +10,7 @@ from typing import List
 from . import paths
 from .pep440 import canonicalize_name
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 _PACKAGE_EXTRA_COLUMNS = (
     ("abi_tag", "TEXT"),
@@ -116,6 +116,23 @@ def _schema_init(conn):
             verified_hash TEXT,
             verified_at REAL,
             PRIMARY KEY (package, version, build))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS node_packages (
+            name TEXT,
+            version TEXT,
+            integrity TEXT DEFAULT '',
+            tarball_url TEXT,
+            store_path TEXT,
+            created REAL,
+            size_bytes INTEGER DEFAULT 0,
+            verified_hash TEXT,
+            verified_at REAL,
+            PRIMARY KEY (name, version, integrity))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS node_project_references (
+            project_id TEXT,
+            name TEXT,
+            version TEXT,
+            integrity TEXT DEFAULT '',
+            PRIMARY KEY (project_id, name, version, integrity))""")
 
         # Migrate existing v1/v2/v3 tables cleanly without data loss
         existing_cols = {
@@ -130,6 +147,19 @@ def _schema_init(conn):
         }
         if "process_start_time" not in lease_cols:
             conn.execute("ALTER TABLE process_leases ADD COLUMN process_start_time INTEGER DEFAULT 0")
+
+        node_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(node_packages)").fetchall()
+        }
+        for col_name, col_type in (
+            ("size_bytes", "INTEGER DEFAULT 0"),
+            ("verified_hash", "TEXT"),
+            ("verified_at", "REAL"),
+        ):
+            if col_name not in node_cols:
+                conn.execute(f"ALTER TABLE node_packages ADD COLUMN {col_name} {col_type}")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_node_project_refs_pkg ON node_project_references (name, version, integrity)")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_packages_name ON packages (name)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_packages_nvb ON packages (name, version, build)")
@@ -646,6 +676,303 @@ def get_unreferenced_packages():
         """).fetchall()
     finally:
         conn.close()
+
+
+def upsert_node_package(rec):
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO node_packages (
+                       name, version, integrity, tarball_url, store_path, created,
+                       size_bytes, verified_hash, verified_at
+                   )
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(name, version, integrity) DO UPDATE SET
+                       tarball_url=CASE WHEN excluded.tarball_url != '' THEN excluded.tarball_url ELSE node_packages.tarball_url END,
+                       store_path=excluded.store_path,
+                       size_bytes=COALESCE(NULLIF(excluded.size_bytes, 0), node_packages.size_bytes),
+                       verified_hash=COALESCE(excluded.verified_hash, node_packages.verified_hash),
+                       verified_at=COALESCE(excluded.verified_at, node_packages.verified_at)""",
+                (
+                    rec["name"],
+                    str(rec["version"]),
+                    rec.get("integrity", "") or "",
+                    rec.get("tarball_url", "") or "",
+                    rec["store_path"],
+                    rec.get("created", time.time()),
+                    int(rec.get("size_bytes") or 0),
+                    rec.get("verified_hash"),
+                    rec.get("verified_at"),
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def get_node_package(name, version, integrity=""):
+    conn = connect()
+    try:
+        return conn.execute(
+            "SELECT name,version,integrity,tarball_url,store_path,created FROM node_packages WHERE name=? AND version=? AND integrity=?",
+            (name, str(version), integrity or ""),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def list_node_packages(name_filter=None):
+    conn = connect()
+    try:
+        if name_filter:
+            return conn.execute(
+                "SELECT name,version,integrity,tarball_url,store_path,created FROM node_packages WHERE name=? ORDER BY name,version",
+                (name_filter,),
+            ).fetchall()
+        return conn.execute(
+            "SELECT name,version,integrity,tarball_url,store_path,created FROM node_packages ORDER BY name,version"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_node_package_details(name_filter=None):
+    conn = connect()
+    try:
+        if name_filter:
+            return conn.execute(
+                """SELECT name,version,integrity,tarball_url,store_path,created,
+                          COALESCE(size_bytes,0),verified_hash,verified_at
+                   FROM node_packages WHERE name=? ORDER BY name,version""",
+                (name_filter,),
+            ).fetchall()
+        return conn.execute(
+            """SELECT name,version,integrity,tarball_url,store_path,created,
+                      COALESCE(size_bytes,0),verified_hash,verified_at
+               FROM node_packages ORDER BY name,version"""
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def set_node_verification(name, version, integrity, verified_hash):
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                """UPDATE node_packages
+                   SET verified_hash=?, verified_at=?
+                   WHERE name=? AND version=? AND integrity=?""",
+                (verified_hash, time.time(), name, str(version), integrity or ""),
+            )
+    finally:
+        conn.close()
+
+
+def delete_node_package(name, version, integrity=""):
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM node_packages WHERE name=? AND version=? AND integrity=?",
+                (name, str(version), integrity or ""),
+            )
+    finally:
+        conn.close()
+
+
+def remove_all_node_references_for_package(name, version, integrity=""):
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM node_project_references WHERE name=? AND version=? AND integrity=?",
+                (name, str(version), integrity or ""),
+            )
+    finally:
+        conn.close()
+
+
+def bind_node_project_packages(root_path: str, entries, project_name: str = None) -> str:
+    """Atomically replaces a project's Node package references in the DB."""
+    abs_root = os.path.abspath(root_path)
+    pid = resolve_project_id(abs_root)
+    proj_name = project_name or Path(abs_root).name
+    conn = connect()
+    try:
+        with conn:
+            existing_proj = conn.execute(
+                "SELECT manifest_type FROM projects WHERE id=?", (pid,)
+            ).fetchone()
+            if existing_proj:
+                mtype = existing_proj[0] or "package.json"
+                if "npm" not in mtype and "package.json" not in mtype:
+                    mtype = f"{mtype}+npm"
+            else:
+                mtype = "package.json"
+            conn.execute(
+                """INSERT INTO projects (id, root_path, name, manifest_type, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       root_path=excluded.root_path,
+                       name=excluded.name,
+                       manifest_type=excluded.manifest_type,
+                       updated_at=excluded.updated_at""",
+                (pid, abs_root, proj_name, mtype, time.time()),
+            )
+            conn.execute("DELETE FROM node_project_references WHERE project_id=?", (pid,))
+            rows = []
+            seen = set()
+            for e in entries or []:
+                key = (pid, e["name"], str(e["version"]), e.get("integrity", "") or "")
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(key)
+            if rows:
+                conn.executemany(
+                    """INSERT OR IGNORE INTO node_project_references
+                       (project_id, name, version, integrity)
+                       VALUES (?, ?, ?, ?)""",
+                    rows,
+                )
+        return pid
+    finally:
+        conn.close()
+
+
+def unbind_node_project(root_path: str) -> int:
+    pid = resolve_project_id(root_path)
+    conn = connect()
+    try:
+        with conn:
+            cur = conn.execute("DELETE FROM node_project_references WHERE project_id=?", (pid,))
+            return cur.rowcount
+    finally:
+        conn.close()
+
+
+def unbind_node_project_package(root_path: str, name: str):
+    pid = resolve_project_id(root_path)
+    conn = connect()
+    try:
+        with conn:
+            rows = conn.execute(
+                "SELECT version, integrity FROM node_project_references WHERE project_id=? AND name=?",
+                (pid, name),
+            ).fetchall()
+            conn.execute(
+                "DELETE FROM node_project_references WHERE project_id=? AND name=?",
+                (pid, name),
+            )
+            return rows
+    finally:
+        conn.close()
+
+
+def node_reference_count(name: str, version: str, integrity: str = None) -> int:
+    conn = connect()
+    try:
+        if integrity is None:
+            return conn.execute(
+                "SELECT COUNT(*) FROM node_project_references WHERE name=? AND version=?",
+                (name, str(version)),
+            ).fetchone()[0]
+        return conn.execute(
+            "SELECT COUNT(*) FROM node_project_references WHERE name=? AND version=? AND integrity=?",
+            (name, str(version), integrity or ""),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def get_node_reference_counts_map():
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT name, version, integrity, COUNT(*) FROM node_project_references GROUP BY name, version, integrity"
+        ).fetchall()
+        return {(r[0], r[1], r[2]): r[3] for r in rows}
+    finally:
+        conn.close()
+
+
+def get_unreferenced_node_packages():
+    conn = connect()
+    try:
+        return conn.execute(
+            """SELECT np.name, np.version, np.integrity, np.store_path, COALESCE(np.size_bytes, 0)
+               FROM node_packages np
+               LEFT JOIN node_project_references nr
+                 ON np.name=nr.name AND np.version=nr.version AND np.integrity=nr.integrity
+               WHERE nr.project_id IS NULL"""
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_node_storage_analytics():
+    conn = connect()
+    try:
+        pkg_rows = conn.execute(
+            "SELECT name, version, integrity, store_path, COALESCE(size_bytes, 0) FROM node_packages"
+        ).fetchall()
+        ref_rows = conn.execute(
+            "SELECT name, version, integrity, COUNT(*) FROM node_project_references GROUP BY name, version, integrity"
+        ).fetchall()
+        proj_rows = conn.execute(
+            """SELECT p.id, p.root_path, p.name, COUNT(nr.name)
+               FROM projects p
+               INNER JOIN node_project_references nr ON p.id = nr.project_id
+               GROUP BY p.id"""
+        ).fetchall()
+    finally:
+        conn.close()
+
+    ref_map = {(r[0], r[1], r[2]): r[3] for r in ref_rows}
+    total_bytes = 0
+    unique_bytes = 0
+    shared_bytes = 0
+    naive_bytes = 0
+    reclaimable_bytes = 0
+    unused_packages = []
+    by_version = []
+
+    for name, ver, integrity, sp, sz in pkg_rows:
+        key = (name, ver, integrity)
+        if not sz and sp and Path(sp).exists():
+            try:
+                sz = sum(f.stat().st_size for f in Path(sp).rglob("*") if f.is_file())
+            except OSError:
+                sz = 0
+        rc = ref_map.get(key, 0)
+        total_bytes += sz
+        naive_bytes += sz * (rc if rc > 0 else 1)
+        if rc >= 2:
+            shared_bytes += sz
+        elif rc == 1:
+            unique_bytes += sz
+        else:
+            unused_packages.append((name, ver, integrity, sz))
+            reclaimable_bytes += sz
+        by_version.append({
+            "name": name,
+            "version": ver,
+            "integrity": integrity,
+            "size_bytes": sz,
+            "project_refs": rc,
+        })
+
+    return {
+        "package_count": len(pkg_rows),
+        "total_bytes": total_bytes,
+        "unique_bytes": unique_bytes,
+        "shared_bytes": shared_bytes,
+        "duplicate_avoided_bytes": max(0, naive_bytes - total_bytes),
+        "reclaimable_bytes": reclaimable_bytes,
+        "unused_packages": unused_packages,
+        "projects": proj_rows,
+        "by_version": by_version,
+    }
 
 
 def get_reference_counts_map():

@@ -877,6 +877,80 @@ def install(
                     rec["installed_all"] = [rec]
                     return rec
 
+    # Transitive store-hit check for pinned specs (or offline installs):
+    # if the entire dependency closure is already satisfied in the Global Store
+    # for the target Python ABI & build, return immediately with zero network I/O.
+    if (
+        not no_deps
+        and not pre
+        and not index_url
+        and not extra_index_url
+        and not extra_index_urls
+        and not find_links
+        and not constraint_files
+        and not only_binary
+        and not no_binary
+    ):
+        all_pinned = True
+        for s in spec_list:
+            if "://" in s or s.lower().endswith(".whl") or Path(s).is_file():
+                all_pinned = False
+                break
+            pn, _ex, ss, _mk = parse_requirement(s)
+            if not pn:
+                all_pinned = False
+                break
+            if not offline:
+                ss_str = str(ss) if ss else ""
+                if "==" not in ss_str or "*" in ss_str:
+                    all_pinned = False
+                    break
+        if all_pinned:
+            try:
+                cur_abi = f"cp{sys.version_info.major}{sys.version_info.minor}"
+                target_abi = get_python_abi_tag(python) if python else cur_abi
+                if target_abi == cur_abi:
+                    from . import bootstrap as _bootstrap, resolver as _resolver
+
+                    store_pkgs = _bootstrap.load_store_packages()
+                    res = _resolver.resolve(
+                        initial_specs=spec_list,
+                        store_packages=store_pkgs,
+                        build_preference=build if build != "default" else None,
+                    )
+                    if res.selected and not res.missing and not res.conflicts:
+                        all_ok = True
+                        installed_all = []
+                        primary_rec = None
+                        for sel_name, (sel_ver, sel_bld, sel_path) in res.selected.items():
+                            sp = Path(sel_path)
+                            if not sp.is_dir() or not any(sp.glob("*.dist-info")):
+                                all_ok = False
+                                break
+                            if build != "default" and req_name and canonicalize_name(sel_name) == canonicalize_name(req_name):
+                                if build not in sel_bld:
+                                    all_ok = False
+                                    break
+                            row = db.get_package(sel_name, str(sel_ver), sel_bld)
+                            item = {
+                                "id": f"{sel_name}-{sel_ver}-{sel_bld}",
+                                "name": sel_name,
+                                "version": str(sel_ver),
+                                "build": sel_bld,
+                                "store_path": sel_path,
+                                "hash": row[4] if row else None,
+                                "python_requires": row[5] if row else None,
+                            }
+                            installed_all.append(item)
+                            if req_name and canonicalize_name(sel_name) == canonicalize_name(req_name):
+                                primary_rec = item
+                        if all_ok and installed_all:
+                            rec = dict(primary_rec or installed_all[0])
+                            rec["installed_all"] = installed_all
+                            return rec
+            except Exception:
+                pass
+
     merged_extras: List[str] = []
     if extra_index_url and extra_index_url not in merged_extras:
         merged_extras.append(extra_index_url)
