@@ -20,9 +20,8 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-for _k in list(sys.modules):
-    if _k == "gpds" or _k.startswith("gpds."):
-        del sys.modules[_k]
+# NOTE: do not purge/reimport gpds here (see test_reliability_031.py):
+# all test modules must share one gpds module identity per process.
 
 from gpds import bootstrap, cli, db, hardware, pep440, resolver, store
 
@@ -223,8 +222,9 @@ class TestUpgradedGPDS(unittest.TestCase):
         with mock.patch.object(hardware, "get_nvidia_gpu_info", return_value={"has_gpu": False, "max_cuda_version": None}):
             ok, _msg = hardware.validate_cuda_build_compatibility("cu124")
             self.assertFalse(ok)
-            self._add_store_pkg("torch", "2.5.1+cu124", build="cp314-win_amd64-cu124")
-            self._add_store_pkg("torch", "2.5.1+cpu", build="cp314-win_amd64-cpu")
+            cur_abi = f"cp{sys.version_info.major}{sys.version_info.minor}"
+            self._add_store_pkg("torch", "2.5.1+cu124", build=f"{cur_abi}-win_amd64-cu124")
+            self._add_store_pkg("torch", "2.5.1+cpu", build=f"{cur_abi}-win_amd64-cpu")
             res = resolver.resolve(["torch"], bootstrap.load_store_packages())
             self.assertEqual(str(res.selected["torch"][0]), "2.5.1+cpu")
 

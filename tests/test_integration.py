@@ -1,9 +1,46 @@
-import os, sys, subprocess, shutil, tempfile
+import base64, hashlib, os, sys, subprocess, shutil, tempfile, zipfile
 from pathlib import Path
 
 GPDS_HOME = os.environ.get("GPDS_HOME", os.path.join(os.environ.get("LOCALAPPDATA"), "GPDS"))
 PYTHONPATH = GPDS_HOME
 BASE_PY = sys.executable
+
+def _make_wheel(dest_dir, name, version):
+    dist_name = name.replace("-", "_")
+    whl_path = dest_dir / f"{dist_name}-{version}-py3-none-any.whl"
+    dist_info = f"{dist_name}-{version}.dist-info"
+    files = {
+        f"{dist_name}/__init__.py": f"__version__ = {version!r}\n".encode("utf-8"),
+        f"{dist_info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode("utf-8"),
+        f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nGenerator: gpds-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    rec = [
+        f"{rel},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode('ascii')},{len(data)}"
+        for rel, data in files.items()
+    ]
+    rec.append(f"{dist_info}/RECORD,,")
+    files[f"{dist_info}/RECORD"] = ("\n".join(rec) + "\n").encode("utf-8")
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        for rel, data in files.items():
+            zf.writestr(rel, data)
+    return whl_path
+
+
+def _ensure_seeded(name, version):
+    """Hermetic seeding: install a tiny synthetic wheel when the requested
+    (name, version) is not already in the store under test. Existing real
+    packages are left untouched (checked via `gpds list`)."""
+    r = run([sys.executable, "-m", "gpds.cli", "list", name])
+    if version in r.stdout:
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="gpds_seed_"))
+    try:
+        whl = _make_wheel(tmp, name, version)
+        r = run([sys.executable, "-m", "gpds.cli", "install", str(whl)])
+        assert r.returncode == 0, (r.stdout, r.stderr)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 
 def run(cmd, cwd=None, env=None):
     e = dict(os.environ)
@@ -26,12 +63,14 @@ def test_venv_integration():
     d = Path(tempfile.mkdtemp())
     venv = d/"venv"
     run([BASE_PY, "-m", "venv", str(venv)])
-    r = run([str(venv/"Scripts"/"python.exe"), "-c", "import sys; print([p for p in sys.path if 'GPDS' in p])"])
+    r = run([str(venv/"Scripts"/"python.exe"), "-c", "import sys; print([p for p in sys.path if 'gpds' in p.lower()])"])
     print(r.stdout)
-    assert "GPDS" in r.stdout, "GPDS not on venv sys.path"
+    assert "gpds" in r.stdout.lower(), "GPDS not on venv sys.path"
     print("PASS: venv integration")
 
 def test_version_isolation():
+    _ensure_seeded("numpy", "1.26.4")
+    _ensure_seeded("numpy", "2.2.0")
     base = Path(tempfile.mkdtemp())
     # venv A
     venv_a = base/"venv_a"; venv_b = base/"venv_b"

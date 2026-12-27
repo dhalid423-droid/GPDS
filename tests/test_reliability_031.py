@@ -19,9 +19,10 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-for _k in list(sys.modules):
-    if _k == "gpds" or _k.startswith("gpds."):
-        del sys.modules[_k]
+# NOTE: do not purge/reimport gpds here. All test modules in one process
+# must share a single gpds module identity; purging made this module's
+# `db`/`bootstrap` objects diverge from sys.modules, so mock.patch on
+# db.acquire_leases_checked no longer reached bootstrap.activate().
 
 from gpds import bootstrap, cli, db, pep440, pip_hook, resolver, store
 

@@ -28,28 +28,35 @@ def test_pip_lifecycle():
     print("\n--- Test: Pip Commands Lifecycle (install, list, show, uninstall) ---")
     tmp = Path(tempfile.mkdtemp(prefix="gpds_pip_test_"))
     try:
-        # 1. pip install colorama==0.4.6
-        r_inst = run_pip(["install", "colorama==0.4.6"], cwd=tmp)
-        print("pip install output:\n", r_inst.stdout.strip())
-        assert r_inst.returncode == 0, f"pip install failed: {r_inst.stderr}"
-        assert "Successfully installed" in r_inst.stdout, "Expected successful install message"
+        # GPDS-managed project (requirements.txt present before install):
+        # pip routes into the Global Store. pyfiglet is used because it is
+        # not a dependency of the test venv (colorama already-satisfied
+        # made the old version of this test environment-dependent).
+        (tmp / "requirements.txt").write_text("pyfiglet==1.0.4\n", encoding="utf-8")
 
-        # 2. pip show colorama
-        (tmp / "requirements.txt").write_text("colorama==0.4.6\n", encoding="utf-8")
-        r_show = run_pip(["show", "colorama"], cwd=tmp)
+        # 1. pip install pyfiglet==1.0.4 -> GPDS store
+        r_inst = run_pip(["install", "pyfiglet==1.0.4"], cwd=tmp)
+        print("pip install output:\n", r_inst.stdout.strip())
+        assert r_inst.returncode == 0, f"pip install failed: {r_inst.stdout} {r_inst.stderr}"
+        assert "GPDS: Successfully installed pyfiglet" in r_inst.stdout, "Expected GPDS store install"
+        assert "store" in r_inst.stdout.lower(), "Expected store path in pip install output"
+
+        # 2. pip show pyfiglet -> Location inside the store
+        r_show = run_pip(["show", "pyfiglet"], cwd=tmp)
         print("pip show output:\n", r_show.stdout.strip())
         assert r_show.returncode == 0, f"pip show failed: {r_show.stderr}"
-        assert "Name: colorama" in r_show.stdout, "Expected Name: colorama in pip show"
+        assert "Name: pyfiglet" in r_show.stdout, "Expected Name: pyfiglet in pip show"
+        assert "store" in r_show.stdout.lower(), "Expected store Location in pip show"
 
         # 3. pip list
         r_list = run_pip(["list"], cwd=tmp)
-        print("pip list contains colorama:", "colorama" in r_list.stdout.lower())
-        assert "colorama" in r_list.stdout.lower(), "Expected colorama in pip list"
+        print("pip list contains pyfiglet:", "pyfiglet" in r_list.stdout.lower())
+        assert "pyfiglet" in r_list.stdout.lower(), "Expected pyfiglet in pip list"
 
-        # 4. pip uninstall colorama
-        r_un = run_pip(["uninstall", "-y", "colorama"], cwd=tmp)
+        # 4. pip uninstall pyfiglet -> project unbind
+        r_un = run_pip(["uninstall", "-y", "pyfiglet"], cwd=tmp)
         print("pip uninstall output:\n", r_un.stdout.strip())
-        assert r_un.returncode == 0, f"pip uninstall failed: {r_un.stderr}"
+        assert r_un.returncode == 0, f"pip uninstall failed: {r_un.stdout} {r_un.stderr}"
         assert "Successfully uninstalled" in r_un.stdout or "Unbound" in r_un.stdout
 
         print("PASS: Pip lifecycle test completed successfully.")

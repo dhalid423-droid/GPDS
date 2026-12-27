@@ -18,9 +18,8 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-for _k in list(sys.modules):
-    if _k == "gpds" or _k.startswith("gpds."):
-        del sys.modules[_k]
+# NOTE: do not purge/reimport gpds here (see test_reliability_031.py):
+# all test modules must share one gpds module identity per process.
 
 from gpds import bootstrap, cli, db, hardware, paths, project, resolver, store
 
@@ -297,9 +296,12 @@ class TestUnifiedGPDS(unittest.TestCase):
 
         ready_file = self.tmp / "ready.flag"
         stop_file = self.tmp / "stop.flag"
+        # Child reports its OWN os.getpid(): when launched via a venv
+        # python.exe stub, Popen.pid is the launcher stub's pid, while
+        # GPDS leases are recorded under the real interpreter pid.
         code = (
-            "import leasedpkg, time, pathlib\n"
-            f"pathlib.Path({str(ready_file)!r}).write_text('1')\n"
+            "import leasedpkg, time, pathlib, os\n"
+            f"pathlib.Path({str(ready_file)!r}).write_text(str(os.getpid()))\n"
             f"while not pathlib.Path({str(stop_file)!r}).exists():\n"
             "    time.sleep(0.05)\n"
             "print(leasedpkg.__version__)\n"
@@ -311,9 +313,10 @@ class TestUnifiedGPDS(unittest.TestCase):
                 time.sleep(0.05)
             self.assertTrue(ready_file.exists(), "Child process did not start in time")
 
-            # Active lease must exist for child PID
+            # Active lease must exist for the child's real interpreter PID
+            child_pid = int(ready_file.read_text().strip())
             leases = db.list_active_leases()
-            self.assertTrue(any(l[1] == proc.pid and l[3] == "leasedpkg" for l in leases))
+            self.assertTrue(any(l[1] == child_pid and l[3] == "leasedpkg" for l in leases))
 
             # Uninstall and GC MUST refuse/protect while child process holds active lease!
             self.assertEqual(cli.main(["uninstall", "leasedpkg==1.0.0"]), 1)

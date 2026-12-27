@@ -8,11 +8,14 @@ Tests:
 5. Multi-Python Compatibility Matrix (Python 3.10, 3.11, 3.12, 3.14)
 6. Package Hash Integrity Verification
 """
+import base64
+import hashlib
 import os
 import sys
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from pathlib import Path
 
 import gpds.db as db
@@ -22,6 +25,44 @@ import gpds.environments as environments
 from gpds.hardware import get_hardware_profile, validate_cuda_build_compatibility
 
 GPDS_HOME = str(paths.home())
+
+def _make_wheel(dest_dir: Path, name: str, version: str) -> Path:
+    dist_name = name.replace("-", "_")
+    whl_path = dest_dir / f"{dist_name}-{version}-py3-none-any.whl"
+    dist_info = f"{dist_name}-{version}.dist-info"
+    files = {
+        f"{dist_name}/__init__.py": f"__version__ = {version!r}\n".encode("utf-8"),
+        f"{dist_info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode("utf-8"),
+        f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nGenerator: gpds-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    rec = [
+        f"{rel},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode('ascii')},{len(data)}"
+        for rel, data in files.items()
+    ]
+    rec.append(f"{dist_info}/RECORD,,")
+    files[f"{dist_info}/RECORD"] = ("\n".join(rec) + "\n").encode("utf-8")
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        for rel, data in files.items():
+            zf.writestr(rel, data)
+    return whl_path
+
+
+def _ensure_seeded(name: str, version: str):
+    """Ensure (name, version) exists in the store under test.
+
+    Hermetic seeding with a tiny synthetic wheel when missing, so these
+    tests no longer depend on a pre-seeded real store. Real packages
+    already in the store are left untouched.
+    """
+    if any(str(r[1]) == version for r in db.list_packages(name)):
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="gpds_seed_"))
+    try:
+        whl = _make_wheel(tmp, name, version)
+        store.install(str(whl), python=sys.executable, no_deps=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 
 def run_proc(cmd, cwd=None, env=None):
     e = dict(os.environ)
@@ -48,6 +89,8 @@ def test_hardware_detection():
 
 def test_version_isolation_three_versions():
     print("\n--- Test 3: Multiple Version Isolation (NumPy 1.26.4, 2.2.0, 2.3.0) ---")
+    for _ver in ("1.26.4", "2.2.0", "2.3.0"):
+        _ensure_seeded("numpy", _ver)
     tmp = Path(tempfile.mkdtemp(prefix="gpds_iso_"))
     try:
         # Create 3 independent project folders
@@ -100,6 +143,7 @@ def test_shared_package_protection():
 
 def test_python_compatibility_matrix():
     print("\n--- Test 5: Multi-Python Compatibility Matrix ---")
+    _ensure_seeded("idna", "3.20")
     interpreters = [
         ("Python 3.14", r"C:\Python314\python.exe"),
         ("Python 3.12", r"C:\Users\dhali\AppData\Local\Programs\Python\Python312\python.exe"),
